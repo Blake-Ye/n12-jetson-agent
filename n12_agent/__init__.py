@@ -4,23 +4,21 @@ from __future__ import annotations
 
 from n12_agent.prompts import PROFILES, build_system_prompt
 from n12_agent.schemas import (
-    CHECK_NAMES,
     SCENARIOS,
+    TOOL_NAMES,
     ActionCode,
-    CheckName,
     DiagnosisOutput,
     DiagnosisStatus,
     Outcome,
     Profile,
     RunRecord,
+    ToolName,
     ToolObservation,
     validate_diagnosis_evidence,
 )
 
 __all__ = [
     "ActionCode",
-    "CHECK_NAMES",
-    "CheckName",
     "DiagnosisOutput",
     "DiagnosisStatus",
     "Outcome",
@@ -28,6 +26,8 @@ __all__ = [
     "Profile",
     "RunRecord",
     "SCENARIOS",
+    "TOOL_NAMES",
+    "ToolName",
     "ToolObservation",
     "build_system_prompt",
     "validate_diagnosis_evidence",

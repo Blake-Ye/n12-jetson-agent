@@ -53,11 +53,11 @@ _TEST_SCENARIO_CONFIG: dict[str, tuple[list[str], dict[str, Any]]] = {
         },
     ),
     "high_load": (
-        ["collect_service_diagnostics"],
+        ["get_gpu_and_power", "get_top_processes"],
         {
             "status": "high_load",
             "action_code": "inspect_hardware",
-            "evidence_ids": ["E001"],
+            "evidence_ids": ["E001", "E002"],
             "summary": "Sustained high CPU and GPU load observed without thermal warning.",
         },
     ),

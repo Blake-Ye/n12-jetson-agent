@@ -2,31 +2,18 @@
 
 A **strictly read-only PydanticAI diagnostic agent** running on **NVIDIA Jetson Orin Nano Super 8GB** (7.2 GiB unified memory, CUDA `llama-server`) for the N12 energy-efficiency and training-payback experiment: comparing **Base**, **Prompt**, and **LoRA** profiles on the same small model backbone.
 
-## PydanticAI 4-Layer Architecture
+## Six read-only tools
 
-`n12_agent/` uses a clean 4-layer architecture that eliminates hand-rolled JSON parsing and guarantees protocol parity between the teacher model (`deepseek`) and the local student model (`local`):
-
-1. **Layer 1 — Schemas & Evidence Validation (`n12_agent/schemas.py`)**
-   Defines `DiagnosisStatus`, `ActionCode`, `CheckName`, `ToolObservation`, `DiagnosisOutput`, `RunRecord`, and `validate_diagnosis_evidence`, enforcing that final diagnoses only cite `evidence_ids` returned by successful (`ok=true`) tool calls in the current run (empty `evidence_ids` is allowed only for 0-tool `info` replies or `unresolved` status).
-2. **Layer 2 — Read-Only Telemetry & Replay (`n12_agent/telemetry.py`)**
-   Defines the `Telemetry` protocol, `JetsonTelemetry` (read-only Linux `/proc`, `/sys`, `ps`, local HTTP health probe, and service log tail; zero `sudo`, zero mutations), `ReplayTelemetry` (covering all 6 scenarios: `healthy`, `memory_growth`, `service_unresponsive`, `high_load`, `thermal_warning`, `info`, with `snapshot` dict injection for **same-prompt, opposite-observation replay**), and `run_composite_checks`.
-3. **Layer 3 — Controlled Prompts & Model Backends (`n12_agent/prompts.py`, `n12_agent/backends.py`)**
-   `build_system_prompt` guarantees that `base` and `lora` use byte-for-byte identical system prompts (isolating LoRA weights from prompt-length effects), while `prompt` appends diagnostic rules and few-shot examples. `build_model` unifies `local` (Orin CUDA `llama-server`), `deepseek` (DeepSeek OpenAI-compatible API / `deepseek-flash`), and `test` (offline `TestModel`).
-4. **Layer 4 — Agent Orchestration, Distillation & CLI (`n12_agent/agent.py`, `n12_agent/distill.py`, `n12_agent/__main__.py`)**
-   `create_agent` registers all 8 strongly typed read-only tools (with `Field` range validation and `ModelRetry` output evidence validation); `run_diagnostic` records a complete `RunRecord` (`elapsed_ms`, token counts, `tool_calls`, `retries`, `observations`, and normalized OpenAI-format `events`); `distill.py` runs teacher-trajectory quality gating and short-prompt SFT export; `__main__.py` provides single-shot, `--chat` REPL, and `--distill-input` batch distillation CLI modes.
-
-## 8 Local Jetson Read-Only Tools
+The agent returns JSON with status, action, evidence IDs and a summary. Base and LoRA share the short prompt. Prompt adds thresholds and examples. The replay engine and the closed-loop evaluator use the same six tools.
 
 | Tool Name | Arguments & Constraints | Telemetry Collected |
 | --- | --- | --- |
 | `get_service_health` | — | Probes the local HTTP health endpoint (`127.0.0.1:<health_port><health_path>`), returning `state`, `http_status`, `latency_ms`, or failure `reason`. |
 | `get_process_memory_history` | `samples: int = 5` (`3..10`) | Samples `VmRSS` for the target PID across a short window, returning `offsets_s`, `rss_kib`, and `delta_kib` (with PID identity verification). |
-| `get_process_cpu_history` | `samples: int = 5` (`3..10`) | Samples target PID CPU utilization (`cpu_percent`) and thread count (`threads`). |
 | `get_gpu_and_power` | — | Reads Jetson GPU load, GPU frequency (MHz), INA3221 power rails (`power_mw`, `total_power_mw`), and `nvpmodel` power mode. |
 | `get_jetson_status` | — | Reads `load_1m`, `mem_available_kib`, root `disk_used_percent`, CPU/GPU/SoC temperatures (`temperatures_c`), `fan_rpm`, and `nvme_temp_c`. |
 | `get_top_processes` | `by: "cpu" \| "rss" = "cpu"`, `limit: int = 5` (`1..10`) | Lists the top N local processes sorted by CPU or RSS. |
-| `get_service_logs_tail` | `lines: int = 20` (`10..50`) | Reads the last N lines of the configured service log file and counts `error_count` and `warn_count`. |
-| `collect_service_diagnostics` | `checks: list[CheckName]` (non-empty) | Composite diagnostic tool: executes multiple atomic checks in order (deduplicated) within a single model turn (`service_health`, `process_memory`, `process_cpu`, `gpu_and_power`, `jetson_status`, `top_processes`, `service_logs`). |
+| `get_service_logs_tail` | `lines: int = 20` (`1..100`) | Reads the last N lines of the configured service log file and counts `error_count` and `warn_count`. |
 
 ### Future Hardware Extensions
 
@@ -89,22 +76,15 @@ Compare `base`, `prompt`, and `lora` on replay or live read-only Jetson telemetr
 .venv/bin/python -m n12_agent --chat --backend local --telemetry jetson --pid "$N12_APP_PID" --health-port 8000
 ```
 
-## TinyAgent-Inspired DeepSeek Distillation -> Short-Prompt `Qwen3-1.7B` LoRA
+## Dataset and evaluation
 
-To give the local 1.7B student model near-`prompt` tool-routing and diagnostic accuracy while keeping `base`'s short system prompt for low inference energy:
-
-1. **Teacher Trajectory Generation (`deepseek-flash` + `prompt`)**: Run `--backend deepseek` over replay/snapshot cases (`--distill-input` accepts JSON or JSONL) with a fixed long `prompt` prefix to maximize Context Cache hit rate.
-2. **Automated Quality Gate (`n12_agent/distill.py`)**: `validate_distill_record` rejects runs with failures, retries, malformed JSON tool arguments, mismatched `expected_status` / `expected_action_code`, exceeded `max_tool_calls`, missing `required_tools` (with `collect_service_diagnostics` sub-check equivalence), mismatched `expected_tool_args`, invalid `evidence_ids`, or ungrounded numeric claims in `summary`.
-3. **Short-Prompt SFT Export (`export_sft_record`)**: Deep-copies trajectory `events`, replaces `events[0]` (long `prompt`) with the short `base` system prompt, preserves `user`, `assistant` (`tool_calls`), `tool` (`observations`), and final `DiagnosisOutput`, and retains `group_id` to prevent train/test leakage.
-4. **Student LoRA Training & Payback Evaluation**: Fine-tune `Qwen3-1.7B` with Unsloth LoRA (`r=16`, 2–3 epochs) on a workstation GPU, export `Q4_K_M` GGUF to Jetson Orin CUDA `llama-server`, and benchmark energy per correct diagnosis against `base` and `prompt` on the frozen test split.
+Use the [N12 workflow](../README.md) to build the frozen splits, train on Frigg, and compare the models. For deployment replay, start the matching model server and run this command from Jetson.
 
 ```bash
-.venv/bin/python -m n12_agent \
-  --backend deepseek --model deepseek-flash \
-  --distill-input outputs/cases/train.jsonl \
-  --distill-output outputs/qwen3_1.7b_sft.jsonl \
-  --student-model Qwen3-1.7B
+.venv/bin/python -m scripts.eval_tool_calling ../references/llm-tool-use-ft/data/sft_qwen3/test.jsonl --profile base --log outputs/base.jsonl
 ```
+
+Use the same model for base and prompt. Switch to the merged model before selecting lora. Tool sets ignore order. The plan metric also checks arguments, multiplicity and required dependencies. Keep board measurements separate from workstation measurements.
 
 ## Log Fields & Exit Codes
 

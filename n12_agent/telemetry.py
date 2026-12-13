@@ -1,10 +1,9 @@
-"""Read-only Jetson telemetry probes, full-scenario replay, and composite check runner."""
+"""Read-only Jetson telemetry probes and full-scenario synthetic replay."""
 
 from __future__ import annotations
 
 import copy
 import http.client
-import os
 import re
 import shutil
 import subprocess
@@ -12,9 +11,9 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Literal, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
-from n12_agent.schemas import CHECK_NAMES, SCENARIOS, CheckName
+from n12_agent.schemas import SCENARIOS
 
 _ERROR_LINE_RE = re.compile(
     r"\b(error|err|exception|traceback|critical|fatal|fail(?:ed)?|timeout|refused)\b",
@@ -48,7 +47,6 @@ class Telemetry(Protocol):
 
     def get_service_health(self) -> dict[str, Any]: ...
     def get_process_memory_history(self, samples: int = 5) -> dict[str, Any]: ...
-    def get_process_cpu_history(self, samples: int = 5) -> dict[str, Any]: ...
     def get_gpu_and_power(self) -> dict[str, Any]: ...
     def get_jetson_status(self) -> dict[str, Any]: ...
     def get_top_processes(
@@ -109,15 +107,6 @@ def _read_int_file(path: Path) -> int | None:
 
 
 # Baseline synthetic scenario templates (deep-copied per call so runs remain isolated).
-_SCENARIO_CPU_SERIES: dict[str, list[float]] = {
-    "healthy": [12.4, 14.1, 13.0, 15.2, 13.8, 12.9, 14.5, 13.4, 14.0, 13.2],
-    "info": [12.4, 14.1, 13.0, 15.2, 13.8, 12.9, 14.5, 13.4, 14.0, 13.2],
-    "memory_growth": [22.1, 24.5, 23.8, 25.0, 26.2, 24.9, 25.4, 24.1, 25.8, 25.2],
-    "service_unresponsive": [1.2, 0.8, 1.0, 0.9, 1.1, 0.7, 1.0, 0.8, 0.9, 1.0],
-    "high_load": [91.8, 89.8, 89.4, 97.7, 93.6, 90.5, 92.1, 94.0, 91.2, 95.3],
-    "thermal_warning": [54.2, 56.0, 55.1, 57.4, 56.8, 55.9, 54.7, 56.3, 55.5, 56.1],
-}
-
 _SCENARIO_LOGS: dict[str, list[str]] = {
     "healthy": [
         "2026-12-05T10:00:01Z INFO service started on port 8000",
@@ -170,7 +159,7 @@ class ReplayTelemetry:
     def _resolve_snapshot(
         self,
         method_name: str,
-        check_name: CheckName,
+        short_name: str,
         baseline: dict[str, Any],
     ) -> dict[str, Any]:
         if not self.snapshot:
@@ -179,10 +168,10 @@ class ReplayTelemetry:
         override: Any = None
         if method_name in self.snapshot:
             override = self.snapshot[method_name]
-        elif check_name in self.snapshot:
-            override = self.snapshot[check_name]
-        elif isinstance(self.snapshot.get("checks"), dict) and check_name in self.snapshot["checks"]:
-            override = self.snapshot["checks"][check_name]
+        elif short_name in self.snapshot:
+            override = self.snapshot[short_name]
+        elif isinstance(self.snapshot.get("checks"), dict) and short_name in self.snapshot["checks"]:
+            override = self.snapshot["checks"][short_name]
 
         if override is None:
             return copy.deepcopy(baseline)
@@ -191,7 +180,7 @@ class ReplayTelemetry:
 
         override_copy = copy.deepcopy(override)
         if override_copy.get("ok") is False:
-            raise ToolUnavailable(str(override_copy.get("error") or f"{check_name} is unavailable"))
+            raise ToolUnavailable(str(override_copy.get("error") or f"{short_name} is unavailable"))
         if override_copy.get("ok") is True and isinstance(override_copy.get("data"), dict):
             override_copy = override_copy["data"]
 
@@ -233,22 +222,6 @@ class ReplayTelemetry:
             resolved.get("offsets_s", [round(i * 0.5, 1) for i in range(len(rss))])[: len(rss)]
         )
         return {**resolved, **_memory_window(resolved_offsets, rss)}
-
-    def get_process_cpu_history(self, samples: int = 5) -> dict[str, Any]:
-        n = _clamp_int(samples, 3, 10)
-        cpu_series = _SCENARIO_CPU_SERIES[self.scenario][:n]
-        offsets = [round((i + 1) * 0.5, 1) for i in range(len(cpu_series))]
-        baseline = {
-            "offsets_s": offsets,
-            "cpu_percent": cpu_series,
-            "threads": 8 if self.scenario == "high_load" else 4,
-        }
-        resolved = self._resolve_snapshot("get_process_cpu_history", "process_cpu", baseline)
-        cpus = list(resolved["cpu_percent"][:n])
-        resolved_offsets = list(
-            resolved.get("offsets_s", [round((i + 1) * 0.5, 1) for i in range(len(cpus))])[: len(cpus)]
-        )
-        return {**resolved, "offsets_s": resolved_offsets, "cpu_percent": cpus}
 
     def get_gpu_and_power(self) -> dict[str, Any]:
         profiles: dict[str, dict[str, Any]] = {
@@ -358,7 +331,7 @@ class ReplayTelemetry:
         return {**resolved, "by": by, "limit": n, "processes": sorted_procs}
 
     def get_service_logs_tail(self, lines: int = 20) -> dict[str, Any]:
-        n = _clamp_int(lines, 10, 50)
+        n = _clamp_int(lines, 1, 100)
         raw_lines = _SCENARIO_LOGS[self.scenario]
         error_count, warn_count = _count_log_severity(raw_lines)
         baseline = {
@@ -451,41 +424,6 @@ class JetsonTelemetry:
             values.append(rss)
             offsets.append(round(time.monotonic() - started, 3))
         return {"pid": self.pid, **_memory_window(offsets, values)}
-
-    def get_process_cpu_history(self, samples: int = 5) -> dict[str, Any]:
-        if self.pid is None:
-            raise ToolUnavailable("Target PID is unconfigured")
-        n = _clamp_int(samples, 3, 10)
-        process = _PROC_ROOT / str(self.pid)
-        clk_tck = float(os.sysconf("SC_CLK_TCK"))
-        utime0, stime0, threads, identity = self._read_proc_stat_fields(process)
-        prev_ticks = utime0 + stime0
-        started = time.monotonic()
-        prev_wall = started
-        offsets: list[float] = []
-        cpu_percent: list[float] = []
-
-        for _ in range(n):
-            if self.sample_interval_s > 0:
-                time.sleep(self.sample_interval_s)
-            utime, stime, threads, current_identity = self._read_proc_stat_fields(process)
-            if current_identity != identity:
-                raise ToolUnavailable("Target process changed during sampling")
-            now = time.monotonic()
-            curr_ticks = utime + stime
-            delta_wall = max(now - prev_wall, 1e-6)
-            delta_proc_s = max(curr_ticks - prev_ticks, 0) / clk_tck
-            cpu_percent.append(round(100.0 * delta_proc_s / delta_wall, 1))
-            offsets.append(round(now - started, 3))
-            prev_ticks = curr_ticks
-            prev_wall = now
-
-        return {
-            "pid": self.pid,
-            "offsets_s": offsets,
-            "cpu_percent": cpu_percent,
-            "threads": threads,
-        }
 
     def _read_gpu_load_and_freq(self) -> tuple[float | None, float | None]:
         gpu_load: float | None = None
@@ -676,7 +614,7 @@ class JetsonTelemetry:
     def get_service_logs_tail(self, lines: int = 20) -> dict[str, Any]:
         if self.log_path is None:
             raise ToolUnavailable("Service log path is unconfigured")
-        n = _clamp_int(lines, 10, 50)
+        n = _clamp_int(lines, 1, 100)
         try:
             with self.log_path.open("r", encoding="utf-8", errors="replace") as fh:
                 tail = [line.rstrip("\r\n") for line in deque(fh, maxlen=n)]
@@ -693,32 +631,4 @@ class JetsonTelemetry:
         }
 
 
-def run_composite_checks(telemetry: Telemetry, checks: list[CheckName]) -> dict[str, Any]:
-    """Run one or more named read-only telemetry checks, deduplicated in order."""
-    if not checks:
-        raise ValueError("checks must be a non-empty list")
-
-    unknown = [c for c in checks if c not in CHECK_NAMES]
-    if unknown:
-        raise ValueError(f"Unknown check name(s) {unknown}; expected subset of {CHECK_NAMES}")
-
-    dispatch: dict[CheckName, Callable[[], dict[str, Any]]] = {
-        "service_health": telemetry.get_service_health,
-        "process_memory": telemetry.get_process_memory_history,
-        "process_cpu": telemetry.get_process_cpu_history,
-        "gpu_and_power": telemetry.get_gpu_and_power,
-        "jetson_status": telemetry.get_jetson_status,
-        "top_processes": telemetry.get_top_processes,
-        "service_logs": telemetry.get_service_logs_tail,
-    }
-
-    unique_checks = list(dict.fromkeys(checks))
-    results: dict[str, dict[str, Any]] = {}
-    for check in unique_checks:
-        try:
-            data = dispatch[check]()
-            results[check] = {"ok": True, "data": data}
-        except (ToolUnavailable, OSError, ValueError, TypeError) as exc:
-            error = str(exc) if isinstance(exc, ToolUnavailable) else f"{type(exc).__name__}: {exc}"
-            results[check] = {"ok": False, "error": error}
-    return {"checks": results}
+LiveJetsonTelemetry = JetsonTelemetry

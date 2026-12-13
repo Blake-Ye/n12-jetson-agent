@@ -26,25 +26,27 @@ ActionCode = Literal[
     "collect_more_data",
 ]
 
-CheckName = Literal[
-    "service_health",
-    "process_memory",
-    "process_cpu",
-    "gpu_and_power",
-    "jetson_status",
-    "top_processes",
-    "service_logs",
+ToolName = Literal[
+    "get_service_health",
+    "get_process_memory_history",
+    "get_gpu_and_power",
+    "get_jetson_status",
+    "get_top_processes",
+    "get_service_logs_tail",
 ]
 
-CHECK_NAMES: tuple[CheckName, ...] = (
-    "service_health",
-    "process_memory",
-    "process_cpu",
-    "gpu_and_power",
-    "jetson_status",
-    "top_processes",
-    "service_logs",
+TOOL_NAMES: tuple[ToolName, ...] = (
+    "get_service_health",
+    "get_process_memory_history",
+    "get_gpu_and_power",
+    "get_jetson_status",
+    "get_top_processes",
+    "get_service_logs_tail",
 )
+
+# Compatibility re-export for n12_agent.__init__; composite macro checks are removed.
+CheckName = ToolName
+CHECK_NAMES: tuple[ToolName, ...] = TOOL_NAMES
 
 SCENARIOS: tuple[str, ...] = (
     "healthy",

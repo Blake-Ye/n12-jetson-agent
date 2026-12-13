@@ -17,7 +17,7 @@ from n12_agent.distill import (
     validate_distill_record,
 )
 from n12_agent.prompts import build_system_prompt
-from n12_agent.schemas import CHECK_NAMES, DiagnosisOutput, RunRecord, ToolObservation
+from n12_agent.schemas import TOOL_NAMES, DiagnosisOutput, RunRecord, ToolObservation
 from n12_agent.telemetry import ReplayTelemetry
 
 
@@ -46,12 +46,17 @@ TEN_RSS_SAMPLES = ("get_process_memory_history", {"samples": 10})
 )
 def test_distill_cases_enforces_blueprint_calls(tmp_path, rounds, status, answer_mode, accepted):
     responses = [[ToolCallPart(tool, args) for tool, args in calls] for calls in rounds]
-    answer = ToolCallPart("final_result", {
-        "status": status,
-        "action_code": "inspect_memory",
-        "evidence_ids": ["E001", "E002"] if answer_mode == "normal" else ["E001"],
-        "summary": "The readings were collected.",
-    })
+    answer = TextPart(
+        json.dumps(
+            {
+                "status": status,
+                "action_code": "inspect_memory",
+                "evidence_ids": ["E001", "E002"] if answer_mode == "normal" else ["E001"],
+                "summary": "The readings were collected.",
+            },
+            ensure_ascii=False,
+        )
+    )
     if answer_mode == "early":
         responses[-1].append(answer)
     else:
@@ -188,8 +193,8 @@ def test_validate_distill_record_rejects_ungrounded_evidence_ids():
     assert "evidence" in reason_failed_obs
 
 
-def test_validate_distill_record_required_tools_and_composite_equivalence():
-    composite_record = RunRecord(
+def test_validate_distill_record_required_tools_and_parallel_calls():
+    parallel_record = RunRecord(
         run_id="r3",
         case_id="c3",
         profile="prompt",
@@ -199,55 +204,96 @@ def test_validate_distill_record_required_tools_and_composite_equivalence():
         system_prompt_sha256="abc",
         question="Check service health and memory.",
         elapsed_ms=400.0,
-        tool_calls=1,
+        tool_calls=2,
         outcome="answered",
         path=[
             {
                 "evidence_id": "E001",
-                "tool": "collect_service_diagnostics",
-                "arguments": {"checks": ["service_health", "process_memory"]},
+                "tool": "get_service_health",
+                "arguments": {},
                 "ok": True,
-            }
+            },
+            {
+                "evidence_id": "E002",
+                "tool": "get_process_memory_history",
+                "arguments": {"samples": 5},
+                "ok": True,
+            },
         ],
         observations=[
             ToolObservation(
                 evidence_id="E001",
-                tool="collect_service_diagnostics",
-                arguments={"checks": ["service_health", "process_memory"]},
+                tool="get_service_health",
+                arguments={},
                 ok=True,
-                data={"checks": {"service_health": {"ok": True}, "process_memory": {"ok": True}}},
-            )
+                data={"state": "responding", "http_status": 200},
+            ),
+            ToolObservation(
+                evidence_id="E002",
+                tool="get_process_memory_history",
+                arguments={"samples": 5},
+                ok=True,
+                data={"rss_kib": [12000, 19000, 26000, 33000, 40000], "delta_kib": 28000},
+            ),
         ],
         diagnosis=DiagnosisOutput(
             status="memory_growth",
             action_code="inspect_memory",
-            evidence_ids=["E001"],
+            evidence_ids=["E001", "E002"],
             summary="Health ok, RSS rising.",
         ),
-        events=[],
+        events=[
+            {"role": "system", "content": build_system_prompt("prompt", "deepseek-v4.1-flash")},
+            {"role": "user", "content": "Check service health and memory."},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "get_process_memory_history", "arguments": '{"samples": 5}'},
+                    },
+                    {
+                        "id": "call_2",
+                        "type": "function",
+                        "function": {"name": "get_service_health", "arguments": "{}"},
+                    },
+                ],
+            },
+            {"role": "assistant", "content": '{"status":"memory_growth"}'},
+        ],
     )
 
-    ok_equiv, reason_equiv = validate_distill_record(
-        composite_record,
+    ok_req, reason_req = validate_distill_record(
+        parallel_record,
         expected_status="memory_growth",
         required_tools=["get_service_health", "get_process_memory_history"],
+        expected_calls=[
+            [
+                {"tool": "get_service_health", "args": {}, "cite": True},
+                {"tool": "get_process_memory_history", "args": {"samples": 5}, "cite": True},
+            ]
+        ],
     )
-    assert ok_equiv, reason_equiv
+    assert ok_req, reason_req
 
     ok_missing, reason_missing = validate_distill_record(
-        composite_record,
+        parallel_record,
         required_tools=["get_service_health", "get_jetson_status"],
     )
     assert not ok_missing
     assert "get_jetson_status" in reason_missing
 
-    # Atomic tool must NOT satisfy requiring collect_service_diagnostics explicitly
-    ok_composite_req, reason_composite_req = validate_distill_record(
-        _sample_record(),
-        required_tools=["collect_service_diagnostics"],
+    # Sequential expected_calls must reject a single parallel round
+    ok_seq_mismatch, _ = validate_distill_record(
+        parallel_record,
+        expected_calls=[
+            {"tool": "get_service_health", "args": {}},
+            {"tool": "get_process_memory_history", "args": {"samples": 5}},
+        ],
     )
-    assert not ok_composite_req
-    assert "collect_service_diagnostics" in reason_composite_req
+    assert not ok_seq_mismatch
 
 
 def test_export_sft_replaces_long_prompt_with_short_base_prompt():
@@ -290,8 +336,7 @@ def test_distill_cases_validates_appends_jsonl_and_reports_counts(tmp_path: Path
         for msg in messages:
             for part in msg.parts:
                 if getattr(part, "part_kind", None) == "system-prompt":
-                    if "3-Layer Triage Strategy" in str(part.content):
-                        seen_profiles.append("prompt")
+                    seen_profiles.append(str(part.content))
                 if getattr(part, "part_kind", None) == "user-prompt":
                     user_text = str(part.content)
 
@@ -304,10 +349,8 @@ def test_distill_cases_validates_appends_jsonl_and_reports_counts(tmp_path: Path
             if "temperature" in user_text:
                 return ModelResponse(
                     parts=[
-                        ToolCallPart(
-                            "collect_service_diagnostics",
-                            {"checks": ["service_health", "jetson_status"]},
-                        )
+                        ToolCallPart("get_service_health", {}),
+                        ToolCallPart("get_jetson_status", {}),
                     ]
                 )
             if "failure" in user_text:
@@ -317,28 +360,32 @@ def test_distill_cases_validates_appends_jsonl_and_reports_counts(tmp_path: Path
         if "temperature" in user_text:
             return ModelResponse(
                 parts=[
-                    ToolCallPart(
-                        "final_result",
-                        {
-                            "status": "thermal_warning",
-                            "action_code": "inspect_hardware",
-                            "evidence_ids": ["E001"],
-                            "summary": "GPU thermal zone at 85.2C.",
-                        },
+                    TextPart(
+                        json.dumps(
+                            {
+                                "status": "thermal_warning",
+                                "action_code": "inspect_hardware",
+                                "evidence_ids": ["E001", "E002"],
+                                "summary": "GPU thermal zone at 85.2C.",
+                            },
+                            ensure_ascii=False,
+                        )
                     )
                 ]
             )
         # Deliberately mismatch expected_status on case 2
         return ModelResponse(
             parts=[
-                ToolCallPart(
-                    "final_result",
-                    {
-                        "status": "healthy",
-                        "action_code": "none",
-                        "evidence_ids": ["E001"],
-                        "summary": "Looks healthy.",
-                    },
+                TextPart(
+                    json.dumps(
+                        {
+                            "status": "healthy",
+                            "action_code": "none",
+                            "evidence_ids": ["E001"],
+                            "summary": "Looks healthy.",
+                        },
+                        ensure_ascii=False,
+                    )
                 )
             ]
         )
@@ -378,7 +425,7 @@ def test_distill_cases_validates_appends_jsonl_and_reports_counts(tmp_path: Path
         student_model_name="Qwen3-1.7B",
     )
     assert summary1 == {"total": 3, "accepted": 1, "rejected": 2}
-    assert all(p == "prompt" for p in seen_profiles) and len(seen_profiles) >= 1
+    assert set(seen_profiles) == {build_system_prompt("prompt", "deepseek-v4.1-flash")}
 
     lines = out_jsonl.read_text(encoding="utf-8").splitlines()
     assert len(lines) == 1
@@ -388,7 +435,10 @@ def test_distill_cases_validates_appends_jsonl_and_reports_counts(tmp_path: Path
     assert row["teacher_model"] == "deepseek-v4.1-flash"
     assert row["student_model"] == "Qwen3-1.7B"
     assert row["messages"][0]["content"] == build_system_prompt("base", "Qwen3-1.7B")
-    assert row["parsed_tools"][0]["name"] == "collect_service_diagnostics"
+    assert {t["name"] for t in row["parsed_tools"]} == {
+        "get_service_health",
+        "get_jetson_status",
+    }
 
     # Calling distill_cases again appends rather than overwriting
     summary2 = distill_cases(
@@ -406,14 +456,16 @@ def test_distill_cases_handles_csv_style_fields_and_direct_info_reply(tmp_path: 
     def info_teacher(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         return ModelResponse(
             parts=[
-                ToolCallPart(
-                    "final_result",
-                    {
-                        "status": "info",
-                        "action_code": "none",
-                        "evidence_ids": [],
-                        "summary": "Read-only Jetson diagnostic agent.",
-                    },
+                TextPart(
+                    json.dumps(
+                        {
+                            "status": "info",
+                            "action_code": "none",
+                            "evidence_ids": [],
+                            "summary": "Read-only Jetson diagnostic agent.",
+                        },
+                        ensure_ascii=False,
+                    )
                 )
             ]
         )
@@ -478,8 +530,8 @@ def test_validate_distill_record_rejects_retries_and_invalid_json_by_default():
     assert "INVALID_JSON" in reason_bad_json
 
 
-def test_validate_distill_record_rejects_failed_subcheck_when_not_unresolved():
-    partial_composite = RunRecord(
+def test_validate_distill_record_rejects_failed_probe_when_not_unresolved():
+    partial_parallel = RunRecord(
         run_id="r-partial",
         case_id="c-partial",
         profile="prompt",
@@ -489,54 +541,62 @@ def test_validate_distill_record_rejects_failed_subcheck_when_not_unresolved():
         system_prompt_sha256="abc",
         question="Check service health and memory.",
         elapsed_ms=350.0,
-        tool_calls=1,
+        tool_calls=2,
         outcome="answered",
         path=[
             {
                 "evidence_id": "E001",
-                "tool": "collect_service_diagnostics",
-                "arguments": {"checks": ["service_health", "process_memory"]},
+                "tool": "get_service_health",
+                "arguments": {},
+                "ok": False,
+            },
+            {
+                "evidence_id": "E002",
+                "tool": "get_process_memory_history",
+                "arguments": {"samples": 5},
                 "ok": True,
-            }
+            },
         ],
         observations=[
             ToolObservation(
                 evidence_id="E001",
-                tool="collect_service_diagnostics",
-                arguments={"checks": ["service_health", "process_memory"]},
+                tool="get_service_health",
+                arguments={},
+                ok=False,
+                error="unconfigured",
+            ),
+            ToolObservation(
+                evidence_id="E002",
+                tool="get_process_memory_history",
+                arguments={"samples": 5},
                 ok=True,
-                data={
-                    "checks": {
-                        "service_health": {"ok": False, "error": "unconfigured"},
-                        "process_memory": {"ok": True, "data": {"delta_kib": 28000}},
-                    }
-                },
-            )
+                data={"delta_kib": 28000},
+            ),
         ],
         diagnosis=DiagnosisOutput(
             status="memory_growth",
             action_code="inspect_memory",
-            evidence_ids=["E001"],
+            evidence_ids=["E002"],
             summary="RSS rising.",
         ),
         events=[],
     )
 
     ok, reason = validate_distill_record(
-        partial_composite,
+        partial_parallel,
         expected_status="memory_growth",
         required_tools=["get_service_health", "get_process_memory_history"],
     )
     assert not ok
-    assert "service_health" in reason
+    assert "get_service_health" in reason
 
-    unresolved_partial = partial_composite.model_copy(
+    unresolved_partial = partial_parallel.model_copy(
         update={
             "outcome": "unresolved",
             "diagnosis": DiagnosisOutput(
                 status="unresolved",
                 action_code="collect_more_data",
-                evidence_ids=["E001"],
+                evidence_ids=["E002"],
                 summary="Service health probe unavailable.",
             ),
         }
@@ -575,14 +635,16 @@ def test_distill_cases_streams_and_flushes_jsonl_per_case(tmp_path: Path):
 
         return ModelResponse(
             parts=[
-                ToolCallPart(
-                    "final_result",
-                    {
-                        "status": "info",
-                        "action_code": "none",
-                        "evidence_ids": [],
-                        "summary": f"Handled {user_text}",
-                    },
+                TextPart(
+                    json.dumps(
+                        {
+                            "status": "info",
+                            "action_code": "none",
+                            "evidence_ids": [],
+                            "summary": f"Handled {user_text}",
+                        },
+                        ensure_ascii=False,
+                    )
                 )
             ]
         )
@@ -685,21 +747,13 @@ def test_validate_distill_record_enforces_expected_tool_args_and_summary_numbers
 
 
 def test_export_openai_tools_schema_wire_faithful():
-    tools = export_openai_tools_schema()
-    assert len(tools) == 9
+    tools = export_openai_tools_schema(profile="base", model_name="Qwen3-1.7B")
+    assert len(tools) == 6
 
-    expected_names = [
-        "get_service_health",
-        "get_process_memory_history",
-        "get_process_cpu_history",
-        "get_gpu_and_power",
-        "get_jetson_status",
-        "get_top_processes",
-        "get_service_logs_tail",
-        "collect_service_diagnostics",
-        "final_result",
-    ]
+    expected_names = list(TOOL_NAMES)
     assert [t["function"]["name"] for t in tools] == expected_names
+    assert "final_result" not in [t["function"]["name"] for t in tools]
+    assert "collect_service_diagnostics" not in [t["function"]["name"] for t in tools]
 
     by_name = {}
     for tool in tools:
@@ -733,11 +787,10 @@ def test_export_openai_tools_schema_wire_faithful():
         _walk_schema(params)
 
     # Verify explicit numeric bounds and enum lists
-    for hist_tool in ("get_process_memory_history", "get_process_cpu_history"):
-        samples_schema = by_name[hist_tool]["properties"]["samples"]
-        assert samples_schema["minimum"] == 3
-        assert samples_schema["maximum"] == 10
-        assert samples_schema["default"] == 5
+    samples_schema = by_name["get_process_memory_history"]["properties"]["samples"]
+    assert samples_schema["minimum"] == 3
+    assert samples_schema["maximum"] == 10
+    assert samples_schema["default"] == 5
 
     top_props = by_name["get_top_processes"]["properties"]
     assert top_props["by"]["enum"] == ["cpu", "rss"]
@@ -746,35 +799,12 @@ def test_export_openai_tools_schema_wire_faithful():
     assert top_props["limit"]["default"] == 5
 
     lines_schema = by_name["get_service_logs_tail"]["properties"]["lines"]
-    assert lines_schema["minimum"] == 10
-    assert lines_schema["maximum"] == 50
+    assert lines_schema["minimum"] == 1
+    assert lines_schema["maximum"] == 100
     assert lines_schema["default"] == 20
 
-    checks_schema = by_name["collect_service_diagnostics"]["properties"]["checks"]
-    assert checks_schema["minItems"] == 1
-    assert checks_schema["items"]["enum"] == list(CHECK_NAMES)
 
-    final_props = by_name["final_result"]["properties"]
-    assert final_props["status"]["enum"] == [
-        "healthy",
-        "memory_growth",
-        "service_unresponsive",
-        "high_load",
-        "thermal_warning",
-        "info",
-        "unresolved",
-    ]
-    assert final_props["action_code"]["enum"] == [
-        "none",
-        "inspect_service",
-        "inspect_memory",
-        "inspect_hardware",
-        "collect_more_data",
-    ]
-    assert set(by_name["final_result"]["required"]) == {"status", "action_code", "summary"}
-
-
-def test_run_diagnostic_and_export_sft_wire_faithful_final_result_tool_call():
+def test_run_diagnostic_and_export_sft_wire_faithful_pure_6_tool():
     turns = iter(
         [
             ModelResponse(
@@ -785,15 +815,18 @@ def test_run_diagnostic_and_export_sft_wire_faithful_final_result_tool_call():
             ),
             ModelResponse(
                 parts=[
-                    TextPart("Memory is steadily rising."),
-                    ToolCallPart(
-                        "final_result",
-                        {
-                            "status": "memory_growth",
-                            "action_code": "inspect_memory",
-                            "evidence_ids": ["E001"],
-                            "summary": "Process RSS grew steadily across 5 samples.",
-                        },
+                    TextPart(
+                        "```json\n"
+                        + json.dumps(
+                            {
+                                "status": "memory_growth",
+                                "action_code": "inspect_memory",
+                                "evidence_ids": ["E001"],
+                                "summary": "Process RSS grew steadily across 5 samples.",
+                            },
+                            ensure_ascii=False,
+                        )
+                        + "\n```"
                     ),
                 ]
             ),
@@ -809,7 +842,6 @@ def test_run_diagnostic_and_export_sft_wire_faithful_final_result_tool_call():
         case_id="wire-001",
         group_id="grp-wire",
         backend="test",
-        preserve_final_result_tool_call=True,
     )
 
     assert record.outcome == "answered"
@@ -828,11 +860,13 @@ def test_run_diagnostic_and_export_sft_wire_faithful_final_result_tool_call():
 
     sft = export_sft_record(record, student_model_name="Qwen3-1.7B", include_tools=True)
     assert "tools" in sft
-    assert len(sft["tools"]) == 9
+    assert len(sft["tools"]) == 6
     assert sft["tools"] == export_openai_tools_schema("base", "Qwen3-1.7B")
+    assert all(t["function"]["name"] != "final_result" for t in sft["tools"])
+    assert all(t["function"]["name"] != "collect_service_diagnostics" for t in sft["tools"])
 
     messages = sft["messages"]
-    # system -> user -> assistant(telemetry tool_call) -> tool(ToolObservation) -> assistant(final_result tool_call)
+    # system -> user -> assistant(telemetry tool_call) -> tool(ToolObservation) -> assistant(raw JSON text)
     assert len(messages) == 5
     assert messages[0] == {
         "role": "system",
@@ -857,22 +891,24 @@ def test_run_diagnostic_and_export_sft_wire_faithful_final_result_tool_call():
     assert tool_obs["ok"] is True
 
     final_msg = messages[-1]
-    assert final_msg["role"] == "assistant"
-    assert final_msg["content"] == ""
-    assert len(final_msg["tool_calls"]) == 1
-    final_call = final_msg["tool_calls"][0]
-    assert final_call["type"] == "function"
-    assert final_call["function"]["name"] == "final_result"
-    assert json.loads(final_call["function"]["arguments"]) == record.diagnosis.model_dump()
+    assert final_msg == {
+        "role": "assistant",
+        "content": json.dumps(record.diagnosis.model_dump(), ensure_ascii=False),
+    }
+    assert "tool_calls" not in final_msg
+    assert not any(
+        msg.get("role") == "tool" and "Final result processed" in str(msg.get("content", ""))
+        for msg in messages
+    )
 
     # Default include_tools=False omits "tools"
     sft_no_tools = export_sft_record(record, student_model_name="Qwen3-1.7B")
     assert "tools" not in sft_no_tools
 
 
-def test_validate_expected_calls_handles_empty_or_malformed_composite_args():
+def test_validate_expected_calls_handles_malformed_and_default_args():
     expected_calls = [
-        {"tool": "collect_service_diagnostics", "args": {"checks": ["service_health", "jetson_status"]}}
+        {"tool": "get_top_processes", "args": {"by": "rss", "limit": 5}}
     ]
 
     def _record_with_tool_args(raw_args: str | None) -> RunRecord:
@@ -880,7 +916,7 @@ def test_validate_expected_calls_handles_empty_or_malformed_composite_args():
             update={
                 "events": [
                     {"role": "system", "content": build_system_prompt("prompt", "deepseek-v4.1-flash")},
-                    {"role": "user", "content": "Check health and temperature."},
+                    {"role": "user", "content": "List top memory processes."},
                     {
                         "role": "assistant",
                         "content": "",
@@ -889,32 +925,39 @@ def test_validate_expected_calls_handles_empty_or_malformed_composite_args():
                                 "id": "call_1",
                                 "type": "function",
                                 "function": {
-                                    "name": "collect_service_diagnostics",
+                                    "name": "get_top_processes",
                                     "arguments": raw_args,
                                 },
                             }
                         ],
                     },
-                    {"role": "assistant", "content": '{"status":"memory_growth"}'},
+                    {"role": "assistant", "content": '{"status":"healthy"}'},
                 ]
             }
         )
 
-    # Empty object {} (missing 'checks') must fail cleanly without KeyError
+    # Empty object {} resolves to default by="cpu", limit=5, which mismatches by="rss" cleanly
     ok_empty, reason_empty = _validate_expected_calls(_record_with_tool_args("{}"), expected_calls)
     assert not ok_empty
     assert "mismatch" in reason_empty
 
+    # Empty object {} matches explicit default by="cpu", limit=5
+    ok_default, _ = _validate_expected_calls(
+        _record_with_tool_args("{}"),
+        [{"tool": "get_top_processes", "args": {"by": "cpu", "limit": 5}}],
+    )
+    assert ok_default
+
     # Malformed JSON must fail cleanly without JSONDecodeError
     ok_bad_json, reason_bad_json = _validate_expected_calls(
-        _record_with_tool_args('{"checks": ['), expected_calls
+        _record_with_tool_args('{"by": '), expected_calls
     )
     assert not ok_bad_json
     assert reason_bad_json == "invalid tool_call arguments JSON"
 
     # Non-dict JSON (e.g. list) and None must fail cleanly without TypeError
     ok_non_dict, reason_non_dict = _validate_expected_calls(
-        _record_with_tool_args('["service_health"]'), expected_calls
+        _record_with_tool_args('["rss"]'), expected_calls
     )
     assert not ok_non_dict
     assert reason_non_dict == "invalid tool_call arguments JSON"

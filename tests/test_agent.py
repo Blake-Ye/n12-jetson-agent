@@ -1,18 +1,31 @@
-"""Tests for the PydanticAI 8-tool diagnostic agent and evidence validation."""
+"""Tests for the PydanticAI 6-tool diagnostic agent and evidence validation."""
 
 from __future__ import annotations
 
 import hashlib
+import json
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
-from n12_agent.agent import JetsonDeps, _normalize_events, create_agent, run_diagnostic
+from n12_agent.agent import (
+    DEFAULT_MAX_REQUESTS,
+    DEFAULT_MAX_TOOL_CALLS,
+    JetsonDeps,
+    _normalize_events,
+    create_agent,
+    export_openai_tools_schema,
+    run_diagnostic,
+)
 from n12_agent.prompts import build_system_prompt
 from n12_agent.schemas import ToolObservation
 from n12_agent.telemetry import ReplayTelemetry
+
+
+def _json_reply(payload: dict) -> ModelResponse:
+    return ModelResponse(parts=[TextPart(json.dumps(payload, ensure_ascii=False))])
 
 
 def test_agent_executes_tool_and_validates_evidence_ids():
@@ -24,31 +37,21 @@ def test_agent_executes_tool_and_validates_evidence_ids():
             return ModelResponse(parts=[ToolCallPart("get_process_memory_history", {"samples": 5})])
         if calls["n"] == 2:
             # Fabricated evidence ID must trigger PydanticAI ModelRetry
-            return ModelResponse(
-                parts=[
-                    ToolCallPart(
-                        "final_result",
-                        {
-                            "status": "memory_growth",
-                            "action_code": "inspect_memory",
-                            "evidence_ids": ["E999"],
-                            "summary": "RSS rising",
-                        },
-                    )
-                ]
+            return _json_reply(
+                {
+                    "status": "memory_growth",
+                    "action_code": "inspect_memory",
+                    "evidence_ids": ["E999"],
+                    "summary": "RSS rising",
+                }
             )
-        return ModelResponse(
-            parts=[
-                ToolCallPart(
-                    "final_result",
-                    {
-                        "status": "memory_growth",
-                        "action_code": "inspect_memory",
-                        "evidence_ids": ["E001"],
-                        "summary": "RSS rose steadily across 5 samples.",
-                    },
-                )
-            ]
+        return _json_reply(
+            {
+                "status": "memory_growth",
+                "action_code": "inspect_memory",
+                "evidence_ids": ["E001"],
+                "summary": "RSS rose steadily across 5 samples.",
+            }
         )
 
     record = run_diagnostic(
@@ -77,18 +80,13 @@ def test_agent_rejects_out_of_range_samples_and_retries():
             return ModelResponse(parts=[ToolCallPart("get_process_memory_history", {"samples": 15})])
         if calls["n"] == 2:
             return ModelResponse(parts=[ToolCallPart("get_process_memory_history", {"samples": 10})])
-        return ModelResponse(
-            parts=[
-                ToolCallPart(
-                    "final_result",
-                    {
-                        "status": "healthy",
-                        "action_code": "none",
-                        "evidence_ids": ["E001"],
-                        "summary": "RSS stable over 10 samples.",
-                    },
-                )
-            ]
+        return _json_reply(
+            {
+                "status": "healthy",
+                "action_code": "none",
+                "evidence_ids": ["E001"],
+                "summary": "RSS stable over 10 samples.",
+            }
         )
 
     record = run_diagnostic(
@@ -104,23 +102,20 @@ def test_agent_rejects_out_of_range_samples_and_retries():
     assert record.retries == 1
 
 
-def test_agent_registers_all_eight_read_only_tools():
+def test_agent_registers_all_six_read_only_tools():
     seen_tools: set[str] = set()
+    seen_output_tools: list[str] = []
 
     def inspect_tools(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         seen_tools.update(t.name for t in info.function_tools)
-        return ModelResponse(
-            parts=[
-                ToolCallPart(
-                    "final_result",
-                    {
-                        "status": "info",
-                        "action_code": "none",
-                        "evidence_ids": [],
-                        "summary": "Read-only diagnostic agent ready.",
-                    },
-                )
-            ]
+        seen_output_tools.extend(t.name for t in info.output_tools)
+        return _json_reply(
+            {
+                "status": "info",
+                "action_code": "none",
+                "evidence_ids": [],
+                "summary": "Read-only diagnostic agent ready.",
+            }
         )
 
     record = run_diagnostic(
@@ -135,14 +130,20 @@ def test_agent_registers_all_eight_read_only_tools():
     expected_tools = {
         "get_service_health",
         "get_process_memory_history",
-        "get_process_cpu_history",
         "get_gpu_and_power",
         "get_jetson_status",
         "get_top_processes",
         "get_service_logs_tail",
-        "collect_service_diagnostics",
     }
     assert seen_tools == expected_tools
+    assert seen_output_tools == []
+    assert DEFAULT_MAX_TOOL_CALLS == 6
+    assert DEFAULT_MAX_REQUESTS == 8
+    wire_tools = export_openai_tools_schema(profile="base", model_name="Qwen3-1.7B")
+    assert len(wire_tools) == 6
+    assert {t["function"]["name"] for t in wire_tools} == expected_tools
+    assert all(t["function"]["name"] != "final_result" for t in wire_tools)
+    assert all(t["function"]["name"] != "collect_service_diagnostics" for t in wire_tools)
     assert record.outcome == "replied"
     assert record.tool_calls == 0
     assert record.case_id == "info-001"
@@ -150,7 +151,10 @@ def test_agent_registers_all_eight_read_only_tools():
     assert record.system_prompt_sha256 == hashlib.sha256(expected_prompt.encode("utf-8")).hexdigest()
     assert record.events[0] == {"role": "system", "content": expected_prompt}
     assert record.events[1] == {"role": "user", "content": "What can you do?"}
-    assert record.events[-1]["role"] == "assistant"
+    assert record.events[-1] == {
+        "role": "assistant",
+        "content": json.dumps(record.diagnosis.model_dump(), ensure_ascii=False),
+    }
 
 
 def test_agent_handles_unavailable_tool_gracefully_as_unresolved():
@@ -160,18 +164,13 @@ def test_agent_handles_unavailable_tool_gracefully_as_unresolved():
         calls["n"] += 1
         if calls["n"] == 1:
             return ModelResponse(parts=[ToolCallPart("get_service_logs_tail", {"lines": 20})])
-        return ModelResponse(
-            parts=[
-                ToolCallPart(
-                    "final_result",
-                    {
-                        "status": "unresolved",
-                        "action_code": "collect_more_data",
-                        "evidence_ids": [],
-                        "summary": "Service logs are unavailable on this host.",
-                    },
-                )
-            ]
+        return _json_reply(
+            {
+                "status": "unresolved",
+                "action_code": "collect_more_data",
+                "evidence_ids": [],
+                "summary": "Service logs are unavailable on this host.",
+            }
         )
 
     telemetry = ReplayTelemetry(
@@ -194,7 +193,7 @@ def test_agent_handles_unavailable_tool_gracefully_as_unresolved():
     assert "unconfigured" in (record.observations[0].error or "")
 
 
-def test_agent_executes_composite_tool_and_records_normalized_events():
+def test_agent_executes_parallel_tools_and_records_normalized_events():
     calls = {"n": 0}
 
     def fake_llm(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -202,24 +201,18 @@ def test_agent_executes_composite_tool_and_records_normalized_events():
         if calls["n"] == 1:
             return ModelResponse(
                 parts=[
-                    ToolCallPart(
-                        "collect_service_diagnostics",
-                        {"checks": ["service_health", "gpu_and_power", "jetson_status"]},
-                    )
+                    ToolCallPart("get_service_health", {}),
+                    ToolCallPart("get_gpu_and_power", {}),
+                    ToolCallPart("get_jetson_status", {}),
                 ]
             )
-        return ModelResponse(
-            parts=[
-                ToolCallPart(
-                    "final_result",
-                    {
-                        "status": "thermal_warning",
-                        "action_code": "inspect_hardware",
-                        "evidence_ids": ["E001"],
-                        "summary": "GPU thermal zone reached 85.2C while service remained healthy.",
-                    },
-                )
-            ]
+        return _json_reply(
+            {
+                "status": "thermal_warning",
+                "action_code": "inspect_hardware",
+                "evidence_ids": ["E001", "E002", "E003"],
+                "summary": "GPU thermal zone reached 85.2C while service remained healthy.",
+            }
         )
 
     record = run_diagnostic(
@@ -231,20 +224,23 @@ def test_agent_executes_composite_tool_and_records_normalized_events():
         backend="test",
     )
     assert record.outcome == "answered"
-    assert record.tool_calls == 1
+    assert record.tool_calls == 3
     assert record.diagnosis is not None
     assert record.diagnosis.status == "thermal_warning"
-    assert record.observations[0].tool == "collect_service_diagnostics"
-    assert record.observations[0].ok is True
-    assert set(record.observations[0].data["checks"].keys()) == {
-        "service_health",
-        "gpu_and_power",
-        "jetson_status",
+    assert {obs.tool for obs in record.observations} == {
+        "get_service_health",
+        "get_gpu_and_power",
+        "get_jetson_status",
     }
+    assert [obs.evidence_id for obs in record.observations] == ["E001", "E002", "E003"]
+    assert all(obs.ok for obs in record.observations)
+    tool_call_events = [e for e in record.events if e.get("role") == "assistant" and e.get("tool_calls")]
+    assert len(tool_call_events) == 1
+    assert len(tool_call_events[0]["tool_calls"]) == 3
     roles = [event["role"] for event in record.events]
     assert roles[0] == "system"
     assert "user" in roles
-    assert "tool" in roles
+    assert roles.count("tool") == 3
     assert roles[-1] == "assistant"
     assert record.prompt_tokens is not None
     assert record.completion_tokens is not None
@@ -292,24 +288,19 @@ def test_agent_executes_remaining_atomic_tools_with_sequential_ids():
             return ModelResponse(
                 parts=[
                     ToolCallPart("get_service_health", {}),
-                    ToolCallPart("get_process_cpu_history", {"samples": 4}),
+                    ToolCallPart("get_process_memory_history", {"samples": 4}),
                     ToolCallPart("get_gpu_and_power", {}),
                     ToolCallPart("get_jetson_status", {}),
                     ToolCallPart("get_top_processes", {"by": "rss", "limit": 3}),
                 ]
             )
-        return ModelResponse(
-            parts=[
-                ToolCallPart(
-                    "final_result",
-                    {
-                        "status": "high_load",
-                        "action_code": "inspect_hardware",
-                        "evidence_ids": ["E001", "E002", "E003", "E004", "E005"],
-                        "summary": "CPU and GPU load are elevated while temperatures remain normal.",
-                    },
-                )
-            ]
+        return _json_reply(
+            {
+                "status": "high_load",
+                "action_code": "inspect_hardware",
+                "evidence_ids": ["E001", "E002", "E003", "E004", "E005"],
+                "summary": "CPU and GPU load are elevated while temperatures remain normal.",
+            }
         )
 
     record = run_diagnostic(
@@ -332,7 +323,7 @@ def test_agent_executes_remaining_atomic_tools_with_sequential_ids():
     assert all(obs.ok for obs in record.observations)
 
 
-def test_agent_composite_all_checks_failed_rejects_citing_failed_evidence():
+def test_agent_parallel_all_checks_failed_rejects_citing_failed_evidence():
     calls = {"n": 0}
 
     def fake_llm(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -340,39 +331,27 @@ def test_agent_composite_all_checks_failed_rejects_citing_failed_evidence():
         if calls["n"] == 1:
             return ModelResponse(
                 parts=[
-                    ToolCallPart(
-                        "collect_service_diagnostics",
-                        {"checks": ["service_health", "service_logs"]},
-                    )
+                    ToolCallPart("get_service_health", {}),
+                    ToolCallPart("get_service_logs_tail", {"lines": 20}),
                 ]
             )
         if calls["n"] == 2:
-            # Citing a failed composite observation must be rejected by output_validator
-            return ModelResponse(
-                parts=[
-                    ToolCallPart(
-                        "final_result",
-                        {
-                            "status": "unresolved",
-                            "action_code": "collect_more_data",
-                            "evidence_ids": ["E001"],
-                            "summary": "All probes failed.",
-                        },
-                    )
-                ]
+            # Citing a failed observation must be rejected by output_validator
+            return _json_reply(
+                {
+                    "status": "unresolved",
+                    "action_code": "collect_more_data",
+                    "evidence_ids": ["E001"],
+                    "summary": "All probes failed.",
+                }
             )
-        return ModelResponse(
-            parts=[
-                ToolCallPart(
-                    "final_result",
-                    {
-                        "status": "unresolved",
-                        "action_code": "collect_more_data",
-                        "evidence_ids": [],
-                        "summary": "Both health and log probes were unavailable.",
-                    },
-                )
-            ]
+        return _json_reply(
+            {
+                "status": "unresolved",
+                "action_code": "collect_more_data",
+                "evidence_ids": [],
+                "summary": "Both health and log probes were unavailable.",
+            }
         )
 
     telemetry = ReplayTelemetry(
@@ -391,7 +370,7 @@ def test_agent_composite_all_checks_failed_rejects_citing_failed_evidence():
         backend="test",
     )
     assert record.outcome == "unresolved"
-    assert record.observations[0].ok is False
+    assert all(obs.ok is False for obs in record.observations)
     assert record.retries == 1
     assert record.diagnosis is not None
     assert record.diagnosis.evidence_ids == []
@@ -411,18 +390,13 @@ def test_agent_recovers_and_normalizes_events_after_malformed_json_tool_call():
             return ModelResponse(
                 parts=[ToolCallPart("get_process_memory_history", {"samples": 5})]
             )
-        return ModelResponse(
-            parts=[
-                ToolCallPart(
-                    "final_result",
-                    {
-                        "status": "memory_growth",
-                        "action_code": "inspect_memory",
-                        "evidence_ids": ["E001"],
-                        "summary": "RSS rose steadily across 5 samples.",
-                    },
-                )
-            ]
+        return _json_reply(
+            {
+                "status": "memory_growth",
+                "action_code": "inspect_memory",
+                "evidence_ids": ["E001"],
+                "summary": "RSS rose steadily across 5 samples.",
+            }
         )
 
     record = run_diagnostic(
@@ -511,18 +485,13 @@ def test_run_diagnostic_preserves_evidence_id_order_for_parallel_tools():
                     ToolCallPart("get_jetson_status", {}),
                 ]
             )
-        return ModelResponse(
-            parts=[
-                ToolCallPart(
-                    "final_result",
-                    {
-                        "status": "healthy",
-                        "action_code": "none",
-                        "evidence_ids": ["E001", "E002"],
-                        "summary": "Service and Jetson status are healthy.",
-                    },
-                )
-            ]
+        return _json_reply(
+            {
+                "status": "healthy",
+                "action_code": "none",
+                "evidence_ids": ["E001", "E002"],
+                "summary": "Service and Jetson status are healthy.",
+            }
         )
 
     record = run_diagnostic(

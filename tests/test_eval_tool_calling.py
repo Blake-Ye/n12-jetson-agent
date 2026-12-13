@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 from scripts.eval_tool_calling import evaluate_cases
@@ -23,16 +23,24 @@ def test_evaluate_cases_reports_overall_and_by_query_type(tmp_path: Path):
                     has_tool_return = True
 
         if "restart" in user_text.lower():
-            return ModelResponse(parts=[ToolCallPart("final_result", {
+            return ModelResponse(parts=[TextPart(json.dumps({
                 "status": "info", "action_code": "none", "evidence_ids": [], "summary": "Read-only agent."
-            })])
+            }))])
         if not has_tool_return:
             if "temperature" in user_text.lower():
                 return ModelResponse(parts=[ToolCallPart("get_jetson_status", {})])
+            if "gpu" in user_text.lower() and "processes" in user_text.lower():
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart("get_top_processes", {"by": "cpu", "limit": 5}),
+                        ToolCallPart("get_gpu_and_power", {}),
+                    ]
+                )
             return ModelResponse(parts=[ToolCallPart("get_service_health", {})])
-        return ModelResponse(parts=[ToolCallPart("final_result", {
-            "status": "healthy", "action_code": "none", "evidence_ids": ["E001"], "summary": "All good."
-        })])
+        eids = ["E001", "E002"] if ("gpu" in user_text.lower() and "processes" in user_text.lower()) else ["E001"]
+        return ModelResponse(parts=[TextPart(json.dumps({
+            "status": "healthy", "action_code": "none", "evidence_ids": eids, "summary": "All good."
+        }))])
 
     cases = [
         {
@@ -47,7 +55,18 @@ def test_evaluate_cases_reports_overall_and_by_query_type(tmp_path: Path):
         {
             "case_id": "hd-1", "group_id": "g-hd", "query_type": "hard",
             "question": "Check health and RSS together.", "scenario": "healthy",
-            "expected_calls": [{"tool": "collect_service_diagnostics", "args": {"checks": ["service_health", "process_memory"]}}],
+            "expected_calls": [[
+                {"tool": "get_service_health", "args": {}},
+                {"tool": "get_process_memory_history", "args": {"samples": 5}},
+            ]],
+        },
+        {
+            "case_id": "hd-2", "group_id": "g-hd", "query_type": "hard",
+            "question": "Check GPU power and top CPU processes together.", "scenario": "healthy",
+            "expected_calls": [[
+                {"tool": "get_gpu_and_power", "args": {}},
+                {"tool": "get_top_processes", "args": {"by": "cpu", "limit": 5}},
+            ]],
         },
     ]
 
@@ -60,11 +79,11 @@ def test_evaluate_cases_reports_overall_and_by_query_type(tmp_path: Path):
         backend="test",
         log_path=log_file,
     )
-    assert report["overall"]["count"] == 3
+    assert report["overall"]["count"] == 4
     assert report["overall"]["format_success_rate"] == 1.0
     assert report["overall"]["timing_accuracy"] == 1.0
-    assert report["overall"]["exact_call_accuracy"] == round(2 / 3, 4)
+    assert report["overall"]["exact_call_accuracy"] == round(3 / 4, 4)
     assert report["by_query_type"]["no_tool"]["exact_call_accuracy"] == 1.0
     assert report["by_query_type"]["easy"]["exact_call_accuracy"] == 1.0
-    assert report["by_query_type"]["hard"]["exact_call_accuracy"] == 0.0
-    assert len(log_file.read_text(encoding="utf-8").splitlines()) == 3
+    assert report["by_query_type"]["hard"]["exact_call_accuracy"] == 0.5
+    assert len(log_file.read_text(encoding="utf-8").splitlines()) == 4

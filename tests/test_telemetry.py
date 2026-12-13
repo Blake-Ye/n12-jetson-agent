@@ -1,4 +1,4 @@
-"""Tests for read-only Jetson telemetry probes, full-scenario replay, and composite checks."""
+"""Tests for read-only Jetson telemetry probes and full-scenario synthetic replay."""
 
 from __future__ import annotations
 
@@ -8,19 +8,19 @@ from types import SimpleNamespace
 
 import pytest
 
-from n12_agent.schemas import CHECK_NAMES, SCENARIOS
+from n12_agent.schemas import SCENARIOS, TOOL_NAMES
 from n12_agent.telemetry import (
     JetsonTelemetry,
+    LiveJetsonTelemetry,
     ReplayTelemetry,
     ToolUnavailable,
-    run_composite_checks,
 )
 
 
 def test_replay_covers_all_six_scenarios():
     high_load = ReplayTelemetry("high_load")
     assert high_load.get_gpu_and_power()["gpu_load_percent"] >= 85.0
-    assert high_load.get_process_cpu_history(3)["cpu_percent"][0] >= 80.0
+    assert high_load.get_top_processes(by="cpu", limit=3)["processes"][0]["cpu_percent"] >= 80.0
 
     thermal = ReplayTelemetry("thermal_warning")
     assert thermal.get_jetson_status()["temperatures_c"]["gpu-thermal"] >= 80.0
@@ -43,12 +43,20 @@ def test_replay_covers_all_six_scenarios():
     assert info.get_top_processes(by="cpu", limit=3)["limit"] == 3
 
 
-def test_replay_all_scenarios_support_all_seven_checks():
+def test_replay_all_scenarios_support_all_six_tools():
+    assert LiveJetsonTelemetry is JetsonTelemetry
     for scenario in SCENARIOS:
         tel = ReplayTelemetry(scenario)
-        out = run_composite_checks(tel, list(CHECK_NAMES))
-        assert list(out["checks"].keys()) == list(CHECK_NAMES)
-        assert all(entry["ok"] is True for entry in out["checks"].values())
+        outputs = {
+            "get_service_health": tel.get_service_health(),
+            "get_process_memory_history": tel.get_process_memory_history(),
+            "get_gpu_and_power": tel.get_gpu_and_power(),
+            "get_jetson_status": tel.get_jetson_status(),
+            "get_top_processes": tel.get_top_processes(),
+            "get_service_logs_tail": tel.get_service_logs_tail(),
+        }
+        assert tuple(outputs.keys()) == TOOL_NAMES
+        assert all(isinstance(v, dict) for v in outputs.values())
 
 
 def test_replay_rejects_unknown_scenario():
@@ -83,23 +91,11 @@ def test_replay_snapshot_supports_checks_envelope_and_unavailable():
             }
         },
     )
-    out = run_composite_checks(tel, ["service_health", "process_memory"])
-    assert out["checks"]["service_health"]["ok"] is True
-    assert out["checks"]["service_health"]["data"]["http_status"] == 503
-    assert out["checks"]["process_memory"] == {"ok": False, "error": "Measurement unavailable"}
-
-
-def test_composite_deduplicates_preserving_order_and_rejects_empty_and_unknown():
-    tel = ReplayTelemetry("healthy")
-    out = run_composite_checks(tel, ["service_health", "gpu_and_power", "service_health"])
-    assert list(out["checks"].keys()) == ["service_health", "gpu_and_power"]
-    assert all(v["ok"] for v in out["checks"].values())
-
-    with pytest.raises(ValueError, match="non-empty"):
-        run_composite_checks(tel, [])
-
-    with pytest.raises(ValueError, match="Unknown check"):
-        run_composite_checks(tel, ["service_health", "unknown_probe"])  # type: ignore[list-item]
+    health = tel.get_service_health()
+    assert health["state"] == "http_error"
+    assert health["http_status"] == 503
+    with pytest.raises(ToolUnavailable, match="Measurement unavailable"):
+        tel.get_process_memory_history()
 
 
 def test_live_jetson_telemetry_unconfigured_raises_tool_unavailable():
@@ -109,34 +105,26 @@ def test_live_jetson_telemetry_unconfigured_raises_tool_unavailable():
     with pytest.raises(ToolUnavailable):
         live.get_process_memory_history(5)
     with pytest.raises(ToolUnavailable):
-        live.get_process_cpu_history(5)
-    with pytest.raises(ToolUnavailable):
         live.get_service_logs_tail(20)
 
 
-def test_composite_captures_tool_unavailable_without_crashing(tmp_path: Path):
-    log_file = tmp_path / "svc.log"
-    log_file.write_text("2026-12-05T10:00:00Z INFO ready\n", encoding="utf-8")
-    live = JetsonTelemetry(pid=None, health_port=None, log_path=log_file)
-    out = run_composite_checks(live, ["service_logs", "service_health", "process_memory"])
-    assert out["checks"]["service_logs"]["ok"] is True
-    assert out["checks"]["service_health"]["ok"] is False
-    assert "unconfigured" in out["checks"]["service_health"]["error"].lower()
-    assert out["checks"]["process_memory"]["ok"] is False
-
-
-def test_live_service_logs_tail_reads_and_counts_warnings_errors(tmp_path: Path):
+def test_live_service_logs_tail_supports_1_to_100_lines_and_counts(tmp_path: Path):
     log_file = tmp_path / "service.log"
-    lines = [f"2026-12-05T10:00:{i:02d}Z INFO request ok" for i in range(15)]
+    lines = [f"2026-12-05T10:00:{i:02d}Z INFO request ok" for i in range(60)]
     lines.append("2026-12-05T10:01:00Z WARN slow inference latency=950ms")
     lines.append("2026-12-05T10:01:01Z ERROR upstream timeout")
     log_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     live = JetsonTelemetry(log_path=log_file)
-    tail = live.get_service_logs_tail(lines=10)
-    assert len(tail["lines"]) == 10
-    assert tail["error_count"] == 1
-    assert tail["warn_count"] == 1
+    tail1 = live.get_service_logs_tail(lines=1)
+    assert len(tail1["lines"]) == 1
+    assert tail1["error_count"] == 1
+    assert tail1["warn_count"] == 0
+
+    tail62 = live.get_service_logs_tail(lines=100)
+    assert len(tail62["lines"]) == 62
+    assert tail62["error_count"] == 1
+    assert tail62["warn_count"] == 1
 
     missing = JetsonTelemetry(log_path=tmp_path / "does_not_exist.log")
     with pytest.raises(ToolUnavailable):
@@ -229,11 +217,6 @@ def test_live_proc_and_sysfs_probes(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert mem["pid"] == 4242
     assert mem["rss_kib"] == [24576, 24576, 24576]
     assert mem["delta_kib"] == 0
-
-    cpu = live.get_process_cpu_history(samples=3)
-    assert cpu["pid"] == 4242
-    assert len(cpu["cpu_percent"]) == 3
-    assert cpu["threads"] == 4
 
     gpu = live.get_gpu_and_power()
     assert gpu["gpu_load_percent"] == 87.5

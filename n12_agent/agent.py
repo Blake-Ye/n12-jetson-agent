@@ -1,4 +1,4 @@
-"""PydanticAI 8-tool read-only diagnostic agent with evidence-grounding validation."""
+"""PydanticAI 6-tool read-only diagnostic agent with evidence-grounding validation."""
 
 from __future__ import annotations
 
@@ -12,15 +12,17 @@ from dataclasses import dataclass, field
 from typing import Annotated, Any, Callable, Literal
 
 from pydantic import Field
-from pydantic_ai import Agent, ModelRetry, RunContext, capture_run_messages
+from pydantic_ai import Agent, ModelRetry, PromptedOutput, RunContext, capture_run_messages
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    RetryFeedbackPart,
     RetryPromptPart,
     SystemPromptPart,
     TextPart,
@@ -31,7 +33,6 @@ from pydantic_ai.messages import (
 
 from n12_agent.prompts import build_system_prompt
 from n12_agent.schemas import (
-    CheckName,
     DiagnosisOutput,
     Outcome,
     Profile,
@@ -39,7 +40,7 @@ from n12_agent.schemas import (
     ToolObservation,
     validate_diagnosis_evidence,
 )
-from n12_agent.telemetry import Telemetry, ToolUnavailable, run_composite_checks
+from n12_agent.telemetry import Telemetry, ToolUnavailable
 
 
 @dataclass
@@ -97,27 +98,38 @@ def _record_tool_call(
             error=error_msg,
         )
     else:
-        ok = True
-        error_msg = None
-        if tool_name == "collect_service_diagnostics":
-            checks_map = data.get("checks")
-            if isinstance(checks_map, dict) and checks_map and not any(
-                isinstance(item, dict) and item.get("ok") is True for item in checks_map.values()
-            ):
-                ok = False
-                error_msg = "All requested diagnostic checks failed"
         observation = ToolObservation(
             evidence_id=evidence_id,
             tool=tool_name,
             arguments=arguments,
-            ok=ok,
+            ok=True,
             source=source,
             data=data,
-            error=error_msg,
+            error=None,
         )
 
     deps.add_observation(observation)
     return observation.model_dump(exclude_none=True)
+
+
+PROMPTED_OUTPUT_TEMPLATE = (
+    "Return ONLY a raw JSON object with keys status, action_code, evidence_ids, summary (no markdown)."
+)
+
+
+def _adapt_model_for_prompted_output(model: Any) -> Any:
+    """Adapt TestModel instances configured with custom_output_args to emit raw JSON text."""
+    if (
+        isinstance(model, TestModel)
+        and model.custom_output_args is not None
+        and model.custom_output_text is None
+    ):
+        return TestModel(
+            call_tools=model.call_tools,
+            custom_output_text=json.dumps(model.custom_output_args, ensure_ascii=False),
+            seed=model.seed,
+        )
+    return model
 
 
 def create_agent(
@@ -126,12 +138,13 @@ def create_agent(
     profile: Profile,
     retries: int = 2,
 ) -> Agent[JetsonDeps, DiagnosisOutput]:
-    """Build the PydanticAI diagnostic agent with 8 read-only tools and evidence validation."""
+    """Build the PydanticAI diagnostic agent with 6 read-only tools and evidence validation."""
     system_prompt = build_system_prompt(profile, model_name)
+    adapted_model = _adapt_model_for_prompted_output(model)
     agent: Agent[JetsonDeps, DiagnosisOutput] = Agent(
-        model=model,
+        model=adapted_model,
         deps_type=JetsonDeps,
-        output_type=DiagnosisOutput,
+        output_type=PromptedOutput(DiagnosisOutput, template=PROMPTED_OUTPUT_TEMPLATE),
         system_prompt=system_prompt,
         retries=retries,
     )
@@ -157,19 +170,6 @@ def create_agent(
             "get_process_memory_history",
             {"samples": samples},
             lambda: ctx.deps.telemetry.get_process_memory_history(samples=samples),
-        )
-
-    @agent.tool
-    def get_process_cpu_history(
-        ctx: RunContext[JetsonDeps],
-        samples: Annotated[int, Field(ge=3, le=10)] = 5,
-    ) -> dict[str, Any]:
-        """Sample target process CPU utilization (%) and thread count over time."""
-        return _record_tool_call(
-            ctx.deps,
-            "get_process_cpu_history",
-            {"samples": samples},
-            lambda: ctx.deps.telemetry.get_process_cpu_history(samples=samples),
         )
 
     @agent.tool
@@ -209,7 +209,7 @@ def create_agent(
     @agent.tool
     def get_service_logs_tail(
         ctx: RunContext[JetsonDeps],
-        lines: Annotated[int, Field(ge=10, le=50)] = 20,
+        lines: Annotated[int, Field(ge=1, le=100)] = 20,
     ) -> dict[str, Any]:
         """Read the tail of the service log file along with error and warning counts."""
         return _record_tool_call(
@@ -217,19 +217,6 @@ def create_agent(
             "get_service_logs_tail",
             {"lines": lines},
             lambda: ctx.deps.telemetry.get_service_logs_tail(lines=lines),
-        )
-
-    @agent.tool
-    def collect_service_diagnostics(
-        ctx: RunContext[JetsonDeps],
-        checks: Annotated[list[CheckName], Field(min_length=1)],
-    ) -> dict[str, Any]:
-        """Run multiple read-only diagnostic checks in a single batched tool call."""
-        return _record_tool_call(
-            ctx.deps,
-            "collect_service_diagnostics",
-            {"checks": list(checks)},
-            lambda: run_composite_checks(ctx.deps.telemetry, list(checks)),
         )
 
     @agent.output_validator
@@ -256,21 +243,24 @@ def export_openai_tools_schema(
     profile: Profile = "base",
     model_name: str = "Qwen3-1.7B",
 ) -> list[dict[str, Any]]:
-    """Export the exact OpenAI wire tool schemas (8 telemetry tools + ``final_result``)."""
+    """Export the exact OpenAI wire tool schemas (strictly 6 read-only telemetry tools)."""
     model = OpenAIChatModel(
         model_name,
         provider=OpenAIProvider(base_url="http://127.0.0.1:8080/v1", api_key="local"),
     )
     agent = create_agent(model=model, model_name=model_name, profile=profile)
     function_tools = [tool.tool_def for tool in agent._function_toolset.tools.values()]
-    output_toolset = getattr(agent._output_schema, "toolset", None)
+    output_schema = agent._output_schema
+    output_toolset = getattr(output_schema, "toolset", None)
     output_tools = list(output_toolset.tool_defs) if output_toolset is not None else []
 
     request_params = ModelRequestParameters(
         function_tools=function_tools,
-        output_mode="tool",
+        output_mode=output_schema.mode,
+        output_object=output_schema.object_def,
         output_tools=output_tools,
-        allow_text_output=False,
+        prompted_output_template=output_schema.template,
+        allow_text_output=output_schema.allows_text,
     )
     _, prepared = model.prepare_request(None, request_params)
     return [
@@ -306,12 +296,14 @@ def _count_retries(messages: list[ModelMessage]) -> int:
 def _normalize_events(
     system_prompt: str,
     messages: list[ModelMessage],
-    preserve_final_result_tool_call: bool = False,
+    final_output: DiagnosisOutput | None = None,
 ) -> list[dict[str, Any]]:
     """Convert PydanticAI message history into normalized OpenAI-style chat events.
 
     Always starts with ``{"role": "system", "content": system_prompt}`` so downstream
-    SFT export can cleanly swap ``events[0]`` between profiles.
+    SFT export can cleanly swap ``events[0]`` between profiles. When ``final_output``
+    is provided, the terminal assistant text message is canonicalized to raw JSON
+    matching ``final_output.model_dump()``.
     """
     events: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
 
@@ -323,15 +315,7 @@ def _normalize_events(
                 if isinstance(part, UserPromptPart):
                     events.append({"role": "user", "content": _stringify_content(part.content)})
                 elif isinstance(part, ToolReturnPart):
-                    is_output_tool = (
-                        part.tool_name == "final_result"
-                        or getattr(part, "tool_kind", None) == "output"
-                    )
-                    if is_output_tool:
-                        if _is_retry_part(part):
-                            events.append(
-                                {"role": "user", "content": _stringify_content(part.content)}
-                            )
+                    if getattr(part, "tool_kind", None) == "output":
                         continue
                     events.append(
                         {
@@ -342,7 +326,7 @@ def _normalize_events(
                         }
                     )
                 elif isinstance(part, RetryPromptPart):
-                    if part.tool_name and part.tool_name != "final_result" and part.tool_call_id:
+                    if part.tool_name and part.tool_call_id:
                         events.append(
                             {
                                 "role": "tool",
@@ -353,10 +337,11 @@ def _normalize_events(
                         )
                     else:
                         events.append({"role": "user", "content": part.model_response()})
+                elif isinstance(part, RetryFeedbackPart):
+                    events.append({"role": "user", "content": part.model_response()})
         elif isinstance(message, ModelResponse):
             text_chunks: list[str] = []
             tool_calls: list[dict[str, Any]] = []
-            final_outputs: list[str] = []
 
             for part in message.parts:
                 if isinstance(part, TextPart):
@@ -371,38 +356,39 @@ def _normalize_events(
                             args_json = part.args_as_json_str()
                         except (ValueError, TypeError):
                             args_json = _stringify_content(part.args)
-                    if part.tool_name == "final_result" and not preserve_final_result_tool_call:
-                        final_outputs.append(args_json)
-                    else:
-                        tool_calls.append(
-                            {
-                                "id": part.tool_call_id,
-                                "type": "function",
-                                "function": {
-                                    "name": part.tool_name,
-                                    "arguments": args_json,
-                                },
-                            }
-                        )
+                    tool_calls.append(
+                        {
+                            "id": part.tool_call_id,
+                            "type": "function",
+                            "function": {
+                                "name": part.tool_name,
+                                "arguments": args_json,
+                            },
+                        }
+                    )
 
-            joined_text = "\n".join(text_chunks) if text_chunks else None
             if tool_calls:
                 events.append(
                     {
                         "role": "assistant",
-                        "content": "" if preserve_final_result_tool_call else joined_text,
+                        "content": "",
                         "tool_calls": tool_calls,
                     }
                 )
-            for final_json in final_outputs:
-                events.append({"role": "assistant", "content": final_json})
-            if not tool_calls and not final_outputs and joined_text is not None:
-                events.append({"role": "assistant", "content": joined_text})
+            elif text_chunks:
+                events.append({"role": "assistant", "content": "\n".join(text_chunks)})
+
+    if final_output is not None:
+        canonical_json = json.dumps(final_output.model_dump(), ensure_ascii=False)
+        if events and events[-1].get("role") == "assistant" and not events[-1].get("tool_calls"):
+            events[-1]["content"] = canonical_json
+        else:
+            events.append({"role": "assistant", "content": canonical_json})
 
     return events
 
 
-DEFAULT_MAX_TOOL_CALLS = 5
+DEFAULT_MAX_TOOL_CALLS = 6
 DEFAULT_MAX_REQUESTS = 8
 
 
@@ -418,7 +404,6 @@ def run_diagnostic(
     group_id: str | None = None,
     max_tool_calls: int = DEFAULT_MAX_TOOL_CALLS,
     max_requests: int = DEFAULT_MAX_REQUESTS,
-    preserve_final_result_tool_call: bool = False,
 ) -> RunRecord:
     """Execute one diagnostic run and return a complete RunRecord."""
     system_prompt = build_system_prompt(profile, model_name)
@@ -456,11 +441,7 @@ def run_diagnostic(
         ]
         failure_retries = _count_retries(captured) if captured else 0
         failure_events = (
-            _normalize_events(
-                system_prompt,
-                captured,
-                preserve_final_result_tool_call=preserve_final_result_tool_call,
-            )
+            _normalize_events(system_prompt, captured)
             if captured
             else [
                 {"role": "system", "content": system_prompt},
@@ -545,9 +526,5 @@ def run_diagnostic(
         diagnosis=diagnosis,
         failure=None,
         observations=observations,
-        events=_normalize_events(
-            system_prompt,
-            messages,
-            preserve_final_result_tool_call=preserve_final_result_tool_call,
-        ),
+        events=_normalize_events(system_prompt, messages, final_output=diagnosis),
     )

@@ -7,10 +7,13 @@ import subprocess
 import sys
 from pathlib import Path
 
-from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 from n12_agent.prompts import build_system_prompt
+
+
+_JETSON_ROOT = Path(__file__).resolve().parent.parent
 
 
 def _run_cli(args: list[str], stdin_text: str | None = None) -> subprocess.CompletedProcess[str]:
@@ -20,6 +23,7 @@ def _run_cli(args: list[str], stdin_text: str | None = None) -> subprocess.Compl
         capture_output=True,
         text=True,
         check=False,
+        cwd=_JETSON_ROOT,
     )
 
 
@@ -151,14 +155,16 @@ def test_cli_distill_with_json_and_jsonl(tmp_path: Path, monkeypatch):
             return ModelResponse(parts=[ToolCallPart("get_service_health", {})])
         return ModelResponse(
             parts=[
-                ToolCallPart(
-                    "final_result",
-                    {
-                        "status": "healthy",
-                        "action_code": "none",
-                        "evidence_ids": ["E001"],
-                        "summary": "Health endpoint returned 200 OK.",
-                    },
+                TextPart(
+                    json.dumps(
+                        {
+                            "status": "healthy",
+                            "action_code": "none",
+                            "evidence_ids": ["E001"],
+                            "summary": "Health endpoint returned 200 OK.",
+                        },
+                        ensure_ascii=False,
+                    )
                 )
             ]
         )
@@ -229,6 +235,7 @@ def test_cli_error_exit_codes(tmp_path: Path):
         capture_output=True,
         text=True,
         check=False,
+        cwd=_JETSON_ROOT,
         env={"PATH": "/usr/bin:/bin", "N12_DISABLE_DOTENV": "1"},
     )
     assert proc_key.returncode == 1

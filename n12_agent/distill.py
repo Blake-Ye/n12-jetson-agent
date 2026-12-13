@@ -16,10 +16,9 @@ from n12_agent.telemetry import ReplayTelemetry
 
 _VALID_OUTCOMES: tuple[str, ...] = ("answered", "replied", "unresolved")
 
-_TOOL_TO_CHECK: dict[str, str] = {
+_TOOL_TO_SHORT_NAME: dict[str, str] = {
     "get_service_health": "service_health",
     "get_process_memory_history": "process_memory",
-    "get_process_cpu_history": "process_cpu",
     "get_gpu_and_power": "gpu_and_power",
     "get_jetson_status": "jetson_status",
     "get_top_processes": "top_processes",
@@ -29,29 +28,12 @@ _TOOL_TO_CHECK: dict[str, str] = {
 
 def _record_called_tool(
     tool_name: str,
-    arguments: dict[str, Any] | None,
-    data: dict[str, Any] | None,
     called_tools: set[str],
     called_checks: set[str],
-    *,
-    allow_failed_checks: bool = False,
 ) -> None:
     called_tools.add(tool_name)
-    if tool_name in _TOOL_TO_CHECK:
-        called_checks.add(_TOOL_TO_CHECK[tool_name])
-        return
-    if tool_name == "collect_service_diagnostics":
-        if isinstance(data, dict) and isinstance(data.get("checks"), dict):
-            for check, item in data["checks"].items():
-                if not isinstance(check, str) or not check:
-                    continue
-                if allow_failed_checks or (isinstance(item, dict) and item.get("ok") is True):
-                    called_checks.add(check)
-            return
-        if isinstance(arguments, dict) and isinstance(arguments.get("checks"), list):
-            for check in arguments["checks"]:
-                if isinstance(check, str) and check:
-                    called_checks.add(check)
+    if tool_name in _TOOL_TO_SHORT_NAME:
+        called_checks.add(_TOOL_TO_SHORT_NAME[tool_name])
 
 
 def _has_invalid_json_tool_call(events: list[dict[str, Any]]) -> bool:
@@ -81,15 +63,6 @@ def _find_failed_probes(record: RunRecord) -> list[str]:
         obs_eids.add(obs.evidence_id)
         if not obs.ok:
             failed.append(f"{obs.tool}({obs.evidence_id})")
-            continue
-        if (
-            obs.tool == "collect_service_diagnostics"
-            and isinstance(obs.data, dict)
-            and isinstance(obs.data.get("checks"), dict)
-        ):
-            for check_name, item in obs.data["checks"].items():
-                if not (isinstance(item, dict) and item.get("ok") is True):
-                    failed.append(f"collect_service_diagnostics.{check_name}({obs.evidence_id})")
 
     for step in record.path:
         eid = step.get("evidence_id")
@@ -106,8 +79,6 @@ def _collect_evidence_and_tools(record: RunRecord) -> tuple[set[str], set[str], 
     evidence_status: dict[str, bool] = {}
     called_tools: set[str] = set()
     called_checks: set[str] = set()
-    allow_failed_checks = record.diagnosis is not None and record.diagnosis.status == "unresolved"
-    obs_eids = {obs.evidence_id for obs in record.observations}
 
     for step in record.path:
         eid = step.get("evidence_id")
@@ -115,30 +86,11 @@ def _collect_evidence_and_tools(record: RunRecord) -> tuple[set[str], set[str], 
             evidence_status[eid] = step.get("ok") is True
         tool = step.get("tool")
         if isinstance(tool, str) and tool:
-            if tool == "collect_service_diagnostics" and isinstance(eid, str) and eid in obs_eids:
-                called_tools.add(tool)
-            elif tool == "collect_service_diagnostics" and not allow_failed_checks and step.get("ok") is not True:
-                called_tools.add(tool)
-            else:
-                _record_called_tool(
-                    tool,
-                    step.get("arguments"),
-                    None,
-                    called_tools,
-                    called_checks,
-                    allow_failed_checks=allow_failed_checks,
-                )
+            _record_called_tool(tool, called_tools, called_checks)
 
     for obs in record.observations:
         evidence_status[obs.evidence_id] = obs.ok
-        _record_called_tool(
-            obs.tool,
-            obs.arguments,
-            obs.data,
-            called_tools,
-            called_checks,
-            allow_failed_checks=allow_failed_checks,
-        )
+        _record_called_tool(obs.tool, called_tools, called_checks)
 
     available_evidence_ids = {eid for eid, is_ok in evidence_status.items() if is_ok}
     return available_evidence_ids, called_tools, called_checks
@@ -158,16 +110,8 @@ def _parse_allowed_values(raw: str | list[str] | tuple[str, ...] | None) -> set[
 
 _TOOL_DEFAULTS: dict[str, dict[str, Any]] = {
     "get_process_memory_history": {"samples": 5},
-    "get_process_cpu_history": {"samples": 5},
     "get_service_logs_tail": {"lines": 20},
     "get_top_processes": {"by": "cpu", "limit": 5},
-}
-
-_COMPOSITE_ARG_MAP: dict[str, tuple[str, dict[str, tuple[str, Any]]]] = {
-    "get_process_memory_history": ("process_memory", {"samples": ("memory_samples", 5)}),
-    "get_process_cpu_history": ("process_cpu", {"samples": ("cpu_samples", 5)}),
-    "get_service_logs_tail": ("service_logs", {"lines": ("log_lines", 20)}),
-    "get_top_processes": ("top_processes", {"by": ("top_by", "cpu"), "limit": ("top_limit", 5)}),
 }
 
 _NUMBER_RE = re.compile(r"(?<![A-Za-z0-9_.])-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|(?<![A-Za-z0-9_.])-?\d+(?:\.\d+)?(?![A-Za-z0-9_])")
@@ -307,17 +251,6 @@ def _validate_expected_tool_args(
                 if all(effective.get(k) == v for k, v in req_args.items()):
                     matched = True
                     break
-            elif called_name == "collect_service_diagnostics" and tool_name in _COMPOSITE_ARG_MAP:
-                check_name, arg_map = _COMPOSITE_ARG_MAP[tool_name]
-                checks_arg = called_args.get("checks")
-                if isinstance(checks_arg, list) and check_name in checks_arg:
-                    effective = {}
-                    for atomic_key, (comp_key, comp_default) in arg_map.items():
-                        effective[atomic_key] = called_args.get(comp_key, comp_default)
-                    observed_for_tool.append(effective)
-                    if all(effective.get(k) == v for k, v in req_args.items()):
-                        matched = True
-                        break
 
         if not matched:
             return (
@@ -329,23 +262,54 @@ def _validate_expected_tool_args(
 
 def _call_signature(tool: str, args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     effective = {**_TOOL_DEFAULTS.get(tool, {}), **args}
-    if tool == "collect_service_diagnostics" and isinstance(effective.get("checks"), list):
-        effective["checks"] = sorted(str(c) for c in effective["checks"])
     return tool, effective
 
 
+def _sig_sort_key(sig: tuple[str, dict[str, Any]]) -> tuple[str, str]:
+    return sig[0], json.dumps(sig[1], sort_keys=True, ensure_ascii=False)
+
+
+def _normalize_expected_rounds(expected_calls: list[Any]) -> list[list[dict[str, Any]]]:
+    """Normalize expected_calls into sequential rounds of 1+ (possibly parallel) calls."""
+    if not expected_calls:
+        return []
+    if any(isinstance(item, list) for item in expected_calls):
+        return [item if isinstance(item, list) else [item] for item in expected_calls]
+    if any(isinstance(item, dict) and "round" in item for item in expected_calls):
+        rounds: list[list[dict[str, Any]]] = []
+        last_round: Any = object()
+        for item in expected_calls:
+            r = item.get("round")
+            if r is not None and r == last_round and rounds:
+                rounds[-1].append(item)
+            else:
+                rounds.append([item])
+                last_round = r
+        return rounds
+    return [[call] for call in expected_calls]
+
+
 def _validate_expected_calls(
-    record: RunRecord, expected_calls: list[dict[str, Any]]
+    record: RunRecord, expected_calls: list[Any]
 ) -> tuple[bool, str]:
-    if not record.events or record.events[-1]["role"] != "assistant":
+    if (
+        not record.events
+        or record.events[-1].get("role") != "assistant"
+        or record.events[-1].get("tool_calls")
+    ):
         return False, "diagnosis must follow the final tool result"
-    expected = [[_call_signature(call["tool"], call["args"])] for call in expected_calls]
+    expected_rounds = _normalize_expected_rounds(expected_calls)
+    expected = [
+        sorted(
+            (_call_signature(call["tool"], call.get("args") or {}) for call in rnd),
+            key=_sig_sort_key,
+        )
+        for rnd in expected_rounds
+    ]
     actual: list[list[tuple[str, dict[str, Any]]]] = []
     for event in record.events:
         tool_calls = event.get("tool_calls")
         if not tool_calls:
-            continue
-        if all(call["function"]["name"] == "final_result" for call in tool_calls):
             continue
         round_sigs: list[tuple[str, dict[str, Any]]] = []
         for call in tool_calls:
@@ -356,10 +320,38 @@ def _validate_expected_calls(
             if not isinstance(parsed_args, dict):
                 return False, "invalid tool_call arguments JSON"
             round_sigs.append(_call_signature(call["function"]["name"], parsed_args))
-        actual.append(round_sigs)
+        actual.append(sorted(round_sigs, key=_sig_sort_key))
     if actual != expected:
         return False, f"tool call sequence mismatch: expected {expected!r}, got {actual!r}"
     return True, "ok"
+
+
+def _find_missing_citations(
+    record: RunRecord, expected_calls: list[Any]
+) -> list[str]:
+    if record.diagnosis is None:
+        return []
+    cited_ids = set(record.diagnosis.evidence_ids)
+    expected_rounds = _normalize_expected_rounds(expected_calls)
+    missing: list[str] = []
+    obs_idx = 0
+    for rnd in expected_rounds:
+        rnd_obs = record.observations[obs_idx : obs_idx + len(rnd)]
+        obs_idx += len(rnd)
+        used: set[int] = set()
+        for call in rnd:
+            sig = _call_signature(call["tool"], call.get("args") or {})
+            matched_obs = None
+            for i, obs in enumerate(rnd_obs):
+                if i in used:
+                    continue
+                if _call_signature(obs.tool, obs.arguments) == sig:
+                    used.add(i)
+                    matched_obs = obs
+                    break
+            if call.get("cite") and matched_obs is not None and matched_obs.evidence_id not in cited_ids:
+                missing.append(matched_obs.evidence_id)
+    return missing
 
 
 def validate_distill_record(
@@ -426,7 +418,7 @@ def validate_distill_record(
             req
             for req in required_tools
             if req not in called_tools
-            and _TOOL_TO_CHECK.get(req) not in called_checks
+            and _TOOL_TO_SHORT_NAME.get(req) not in called_checks
             and req not in called_checks
         ]
         if missing:
@@ -441,11 +433,7 @@ def validate_distill_record(
         ok_calls, reason_calls = _validate_expected_calls(record, expected_calls)
         if not ok_calls:
             return False, reason_calls
-        missing_citations = [
-            observation.evidence_id
-            for call, observation in zip(expected_calls, record.observations)
-            if call.get("cite") and observation.evidence_id not in record.diagnosis.evidence_ids
-        ]
+        missing_citations = _find_missing_citations(record, expected_calls)
         if missing_citations:
             return False, f"missing required evidence: {missing_citations}"
 

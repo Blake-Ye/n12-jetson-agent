@@ -1,8 +1,4 @@
-"""Evaluate Tool-Calling accuracy (timing, exact call, format) by query_type.
-
-Inspired by ShawhinT/llm-tool-use-ft's 3-metric evaluation breakdown (`no_tool`,
-`easy`, `hard`) and tailored for N12 Base / Prompt / LoRA comparisons on Jetson.
-"""
+"""Score full tool plans against the same frozen cases used on the workstation."""
 
 from __future__ import annotations
 
@@ -15,7 +11,7 @@ from typing import Any
 
 from n12_agent.agent import run_diagnostic
 from n12_agent.backends import build_model
-from n12_agent.distill import _validate_expected_calls
+from n12_agent.plan import summary_matches, compare, event_batches, evidence_matches
 from n12_agent.schemas import Profile, RunRecord
 from n12_agent.telemetry import ReplayTelemetry
 
@@ -25,14 +21,39 @@ def score_record(record: RunRecord, case: dict[str, Any]) -> dict[str, Any]:
     expected_calls = case.get("expected_calls") or []
     tool_needed = len(expected_calls) > 0
     tool_called = record.tool_calls > 0
-    format_ok = record.failure is None and record.diagnosis is not None and record.outcome != "failed"
+    format_ok = (
+        record.failure is None
+        and record.diagnosis is not None
+        and record.outcome != "failed"
+    )
     timing_ok = format_ok and (tool_called == tool_needed)
-    if format_ok:
-        exact_ok, reason = _validate_expected_calls(record, expected_calls)
-    else:
-        exact_ok, reason = False, f"failed: {record.failure}"
-
+    try:
+        batches = event_batches(record.events)
+        plan = compare(case, batches)
+    except (TypeError, ValueError, KeyError):
+        plan = compare(case, [])
+        plan.update(plan_ok=False, tool_set_ok=False, call_multiset_ok=False)
+    plan["plan_ok"] &= record.failure is None and record.retries == 0
+    gold = case.get("gold_diagnosis")
+    diag = record.diagnosis.model_dump() if format_ok else {}
+    obs = [o.model_dump() for o in record.observations]
+    grounded = evidence_matches(diag, obs)
+    correct = bool(
+        format_ok
+        and gold
+        and diag["status"] == gold["status"]
+        and diag["action_code"] == gold["action_code"]
+    )
+    exact_ok = format_ok and plan["plan_ok"]
+    reason = "ok" if exact_ok else record.failure or "tool plan mismatch"
     return {
+        **plan,
+        "diagnosis_ok": correct,
+        "evidence_ok": grounded,
+        "task_ok": exact_ok
+        and correct
+        and grounded
+        and summary_matches(case, diag["summary"], obs),
         "case_id": case.get("case_id"),
         "group_id": case.get("group_id"),
         "query_type": case.get("query_type", "hard"),
@@ -56,6 +77,17 @@ def _aggregate(rows: list[dict[str, Any]]) -> dict[str, Any]:
     ctoks = [r["completion_tokens"] for r in rows if r["completion_tokens"] is not None]
     return {
         "count": n,
+        **{
+            k + "_accuracy": round(sum(r[k + "_ok"] for r in rows) / n, 4)
+            for k in (
+                "tool_set",
+                "call_multiset",
+                "plan",
+                "task",
+                "diagnosis",
+                "evidence",
+            )
+        },
         "format_success_rate": round(sum(r["format_ok"] for r in rows) / n, 4),
         "timing_accuracy": round(sum(r["timing_ok"] for r in rows) / n, 4),
         "exact_call_accuracy": round(sum(r["exact_call_ok"] for r in rows) / n, 4),
@@ -85,9 +117,14 @@ def evaluate_cases(
 
     try:
         for case in cases:
-            telemetry = ReplayTelemetry(case.get("scenario", "healthy"), case.get("snapshot"))
+            telemetry = ReplayTelemetry(
+                case.get("scenario", "healthy"),
+                case.get("telemetry_snapshot", case.get("snapshot")),
+            )
             record = run_diagnostic(
-                question=case["question"],
+                question=case["question"]
+                if "question" in case
+                else case["messages"][1]["content"],
                 model=model,
                 model_name=model_name,
                 telemetry=telemetry,
@@ -100,7 +137,17 @@ def evaluate_cases(
             results.append(scored)
             by_type[scored["query_type"]].append(scored)
             if log_fh is not None:
-                log_fh.write(json.dumps({**scored, "run_id": record.run_id, "profile": profile, "model": model_name}) + "\n")
+                log_fh.write(
+                    json.dumps(
+                        {
+                            **scored,
+                            "run_id": record.run_id,
+                            "profile": profile,
+                            "model": model_name,
+                        }
+                    )
+                    + "\n"
+                )
                 log_fh.flush()
     finally:
         if log_fh is not None:
@@ -111,22 +158,39 @@ def evaluate_cases(
         "backend": backend,
         "model": model_name,
         "overall": _aggregate(results),
+        "complex": _aggregate(
+            [
+                r
+                for r in results
+                if r["expected_tool_count"] >= 2 or r["query_type"] == "conditional"
+            ]
+        ),
         "by_query_type": {qt: _aggregate(rows) for qt, rows in sorted(by_type.items())},
     }
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("cases_jsonl", type=Path, help="Frozen test.jsonl produced by scripts/build_cases.py")
-    parser.add_argument("--backend", choices=("local", "deepseek", "test"), default="local")
+    parser.add_argument(
+        "cases_jsonl", type=Path, help="Frozen test.jsonl produced by build.py"
+    )
+    parser.add_argument(
+        "--backend", choices=("local", "deepseek", "test"), default="local"
+    )
     parser.add_argument("--profile", choices=("base", "prompt", "lora"), default="base")
     parser.add_argument("--model", default=None)
     parser.add_argument("--model-port", type=int, default=8080)
     parser.add_argument("--base-url", default=None)
-    parser.add_argument("--log", type=Path, default=None, help="Optional per-case JSONL output path")
+    parser.add_argument(
+        "--log", type=Path, default=None, help="Optional per-case JSONL output path"
+    )
     args = parser.parse_args()
 
-    cases = [json.loads(line) for line in args.cases_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
+    cases = [
+        json.loads(line)
+        for line in args.cases_jsonl.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
     model, model_name = build_model(
         backend=args.backend,
         model_name=args.model,
