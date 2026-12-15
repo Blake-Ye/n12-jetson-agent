@@ -104,7 +104,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--profile",
         choices=PROFILES,
         default="base",
-        help="Controlled system prompt profile (base, prompt, grounded, or lora).",
+        help="Controlled system prompt profile (base, prompt, grounded, grounded_short, or lora).",
     )
     parser.add_argument(
         "--telemetry",

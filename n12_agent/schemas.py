@@ -7,7 +7,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, field_validator
 
 CacheMode = Literal["off", "within", "prefix"]
-Profile = Literal["base", "prompt", "lora", "grounded"]
+Profile = Literal["base", "prompt", "lora", "grounded", "grounded_short"]
 
 DiagnosisStatus = Literal[
     "healthy",

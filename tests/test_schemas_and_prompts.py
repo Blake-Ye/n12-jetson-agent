@@ -15,7 +15,7 @@ from n12_agent.schemas import (
 
 
 def test_lora_and_base_prompts_are_identical():
-    assert PROFILES == ("base", "prompt", "lora", "grounded")
+    assert PROFILES == ("base", "prompt", "lora", "grounded", "grounded_short")
     base = build_system_prompt("base", "Qwen3-1.7B")
     lora = build_system_prompt("lora", "Qwen3-1.7B")
     prompt = build_system_prompt("prompt", "Qwen3-1.7B")

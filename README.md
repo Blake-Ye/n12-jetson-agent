@@ -97,3 +97,9 @@ Use the same model for base and prompt. Switch to the merged model before select
 Use `--cache-mode off`, `--cache-mode within` or `--cache-mode prefix` with the local CLI, chat or evaluation script. The three explicit modes use temperature 0, a 256-token cap and non-thinking chat. Omit the flag to leave server defaults alone. Within starts each task with cache_prompt=false, then reuses its history. Prefix also permits reuse on the first request. Neither tool responses nor final diagnoses are memoized.
 
 Logs include cache_turns, prompt_tokens (logical), cached_tokens and prefill_tokens (logical minus cached) even when a later turn fails. Use a llama-server that reports usage.prompt_tokens_details.cached_tokens. Other OpenAI-compatible endpoints can silently report zero. Native tool turns require disabling the local JSON-only response grammar. Pydantic still validates the final diagnosis. The optional grounded profile removes example measurements from the parallel demonstration. It remains experimental.
+
+The `grounded_short` profile additionally removes the two routing lines about parallelism and conditional execution. The stop rule remains. Use it as a validation candidate, not a guaranteed replacement for the default profile. For a resident local server on port 18080:
+
+```bash
+.venv/bin/python -m n12_agent 'Check GPU load and power.' --model-port 18080 --cache-mode prefix --telemetry jetson --profile grounded_short
+```
