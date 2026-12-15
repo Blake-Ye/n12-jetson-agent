@@ -552,11 +552,13 @@ class JetsonTelemetry:
                 name = (hwmon / "name").read_text(encoding="utf-8").strip().lower()
             except OSError:
                 continue
-            if "nvme" in name:
+            # Orin L4T R36 exposes tachometry on a separate hwmon device.
+            if fan_rpm is None and name == "pwm_tach":
+                fan_rpm = _read_int_file(hwmon / "rpm")
+            if "nvme" in name and nvme_temp_c is None:
                 temp_mc = _read_int_file(hwmon / "temp1_input")
                 if temp_mc is not None:
                     nvme_temp_c = round(temp_mc / 1000.0, 1)
-                    break
 
         return {
             "load_1m": load_1m,

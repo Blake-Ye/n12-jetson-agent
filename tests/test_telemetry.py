@@ -249,3 +249,20 @@ def test_live_top_processes_parses_ps_output_and_sorts(monkeypatch: pytest.Monke
     by_rss = live.get_top_processes(by="rss", limit=2)
     assert [p["pid"] for p in by_rss["processes"]] == [202, 303]
     assert by_rss["processes"][1]["comm"] == "worker helper"
+
+
+def test_orin_tachometer_after_nvme(tmp_path, monkeypatch):
+    monkeypatch.setattr("n12_agent.telemetry._PROC_ROOT", tmp_path)
+    (tmp_path / "loadavg").write_text("0.5 0.3 0.2 1/100 7")
+    (tmp_path / "meminfo").write_text("MemAvailable: 12345 kB\n")
+    monkeypatch.setattr("n12_agent.telemetry._SYS_ROOT", tmp_path)
+    for idx, (name, key, value) in enumerate(
+        [("nvme", "temp1_input", "38300"), ("pwm_tach", "rpm", "1355")]
+    ):
+        device = tmp_path / f"class/hwmon/hwmon{idx}"
+        device.mkdir(parents=True)
+        (device / "name").write_text(name)
+        (device / key).write_text(value)
+    result = JetsonTelemetry().get_jetson_status()
+    assert result["fan_rpm"] == 1355
+    assert result["nvme_temp_c"] == 38.3
