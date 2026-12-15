@@ -91,3 +91,9 @@ Use the same model for base and prompt. Switch to the merged model before select
 - Single-shot runs print `RunRecord` JSON (or a compact summary with `--pretty`) and append to JSONL when `--log <path>` is given. `answered`, `replied`, and `unresolved` exit with code `0`; `failed` and CLI/runtime errors exit with code `1`.
 - `RunRecord` captures `run_id`, `case_id`, `group_id`, `profile`, `backend`, `model`, `telemetry_source`, `system_prompt_sha256`, `elapsed_ms`, `prompt_tokens`, `completion_tokens`, `tool_calls`, `retries`, `outcome`, `path`, `diagnosis`, `failure`, `observations`, and `events`.
 - External power-meter energy logs align to request records via `case_id`, `run_id`, and `elapsed_ms`.
+
+## Local llama.cpp KV cache
+
+Use `--cache-mode off`, `--cache-mode within` or `--cache-mode prefix` with the local CLI, chat or evaluation script. The three explicit modes use temperature 0, a 256-token cap and non-thinking chat. Omit the flag to leave server defaults alone. Within starts each task with cache_prompt=false, then reuses its history. Prefix also permits reuse on the first request. Neither tool responses nor final diagnoses are memoized.
+
+Logs include cache_turns, prompt_tokens (logical), cached_tokens and prefill_tokens (logical minus cached) even when a later turn fails. Use a llama-server that reports usage.prompt_tokens_details.cached_tokens. Other OpenAI-compatible endpoints can silently report zero. Native tool turns require disabling the local JSON-only response grammar. Pydantic still validates the final diagnosis. The optional grounded profile removes example measurements from the parallel demonstration. It remains experimental.

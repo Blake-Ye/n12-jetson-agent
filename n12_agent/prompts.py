@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from n12_agent.schemas import Profile
 
-PROFILES: tuple[Profile, ...] = ("base", "prompt", "lora")
+PROFILES: tuple[Profile, ...] = ("base", "prompt", "lora", "grounded")
 
 # Shared concise prompt used identically by both `base` and `lora` profiles so
 # energy-payback comparisons isolate LoRA weights from prompt-length effects.
@@ -71,4 +71,13 @@ def build_system_prompt(profile: Profile, model_name: str) -> str:
         raise ValueError(f"Unknown profile {profile!r}; expected one of {PROFILES}")
     if profile in ("base", "lora"):
         return _BASE_SYSTEM_PROMPT
-    return f"{_BASE_SYSTEM_PROMPT}\n{_PROMPT_EXTENSION}"
+    text = f"{_BASE_SYSTEM_PROMPT}\n{_PROMPT_EXTENSION}"
+    if profile == "grounded":
+        # Demonstrate routing only. Numeric example values can leak into reports.
+        begin = text.index("Results: E001 ok=true GPU")
+        end = text.index('User: "Check the HTTP endpoint."', begin)
+        text = text[:begin] + (
+            "After both results, summarize only the measurements actually returned. "
+            "Never report a temperature without a board temperature reading.\n\n"
+        ) + text[end:]
+    return text

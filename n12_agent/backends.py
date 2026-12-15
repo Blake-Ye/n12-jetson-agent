@@ -57,7 +57,10 @@ def build_model(
         resolved_base_url = base_url or f"http://127.0.0.1:{local_port}/v1"
         resolved_key = api_key or "local"
         provider = OpenAIProvider(base_url=resolved_base_url, api_key=resolved_key)
-        return OpenAIChatModel(resolved_name, provider=provider), resolved_name
+        # llama.cpp JSON grammar prevents native <tool_call> emission. Keep the
+        # final diagnosis validated by PromptedOutput, without constraining tool turns.
+        return OpenAIChatModel(resolved_name, provider=provider,
+                               profile={"supports_json_object_output": False}), resolved_name
 
     if backend == "deepseek":
         _load_dotenv()

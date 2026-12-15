@@ -33,6 +33,7 @@ from pydantic_ai.messages import (
 
 from n12_agent.prompts import build_system_prompt
 from n12_agent.schemas import (
+    CacheMode,
     DiagnosisOutput,
     Outcome,
     Profile,
@@ -132,17 +133,38 @@ def _adapt_model_for_prompted_output(model: Any) -> Any:
     return model
 
 
+def _cache_settings(mode: CacheMode, step: int):
+    return {"temperature": 0.0, "max_tokens": 256, "extra_body": {
+        "cache_prompt": mode == "prefix" or (mode == "within" and step > 1),
+        "chat_template_kwargs": {"enable_thinking": False},
+    }}
+
+
+def _cache_record(mode, messages):
+    if mode is None:
+        return {}
+    turns = [{"input": m.usage.input_tokens, "cached": m.usage.cache_read_tokens}
+             for m in messages if isinstance(m, ModelResponse)]
+    if not turns or any(t["input"] <= 0 or not 0 <= t["cached"] <= t["input"] for t in turns):
+        return {"cache_mode": mode}
+    cached = sum(t["cached"] for t in turns)
+    return dict(cache_mode=mode, cache_turns=turns, cached_tokens=cached,
+                prefill_tokens=sum(t["input"] for t in turns) - cached)
+
+
 def create_agent(
     model: Any,
     model_name: str,
     profile: Profile,
     retries: int = 2,
+    cache_mode: CacheMode | None = None,
 ) -> Agent[JetsonDeps, DiagnosisOutput]:
     """Build the PydanticAI diagnostic agent with 6 read-only tools and evidence validation."""
     system_prompt = build_system_prompt(profile, model_name)
     adapted_model = _adapt_model_for_prompted_output(model)
     agent: Agent[JetsonDeps, DiagnosisOutput] = Agent(
         model=adapted_model,
+        model_settings=(lambda ctx: _cache_settings(cache_mode, ctx.run_step)) if cache_mode else None,
         deps_type=JetsonDeps,
         output_type=PromptedOutput(DiagnosisOutput, template=PROMPTED_OUTPUT_TEMPLATE),
         system_prompt=system_prompt,
@@ -404,11 +426,15 @@ def run_diagnostic(
     group_id: str | None = None,
     max_tool_calls: int = DEFAULT_MAX_TOOL_CALLS,
     max_requests: int = DEFAULT_MAX_REQUESTS,
+    cache_mode: CacheMode | None = None,
 ) -> RunRecord:
     """Execute one diagnostic run and return a complete RunRecord."""
     system_prompt = build_system_prompt(profile, model_name)
     system_prompt_sha256 = hashlib.sha256(system_prompt.encode("utf-8")).hexdigest()
+    if cache_mode is not None and backend != "local":
+        raise ValueError("KV cache controls require local llama-server")
     agent = create_agent(
+        cache_mode=cache_mode,
         model=model,
         model_name=model_name,
         profile=profile,
@@ -479,6 +505,7 @@ def run_diagnostic(
             failure={"type": type(exc).__name__, "message": str(exc)},
             observations=observations,
             events=failure_events,
+            **_cache_record(cache_mode, captured),
         )
 
     elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
@@ -527,4 +554,5 @@ def run_diagnostic(
         failure=None,
         observations=observations,
         events=_normalize_events(system_prompt, messages, final_output=diagnosis),
+        **_cache_record(cache_mode, messages),
     )

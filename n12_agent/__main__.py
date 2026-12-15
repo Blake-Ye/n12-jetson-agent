@@ -104,7 +104,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--profile",
         choices=PROFILES,
         default="base",
-        help="Controlled system prompt profile (base, prompt, or lora).",
+        help="Controlled system prompt profile (base, prompt, grounded, or lora).",
     )
     parser.add_argument(
         "--telemetry",
@@ -118,6 +118,8 @@ def build_parser() -> argparse.ArgumentParser:
         default="healthy",
         help="Synthetic replay scenario when --telemetry=replay.",
     )
+    parser.add_argument("--cache-mode", choices=("off", "within", "prefix"),
+                        help="Local llama-server KV reuse. Omit to keep server defaults.")
     parser.add_argument("--model", default=None, help="Override model name/alias.")
     parser.add_argument(
         "--model-port",
@@ -334,6 +336,7 @@ def _run_chat(args: argparse.Namespace, model: Any, model_name: str, telemetry: 
                 telemetry=telemetry,
                 profile=args.profile,
                 case_id=case_id,
+                cache_mode=args.cache_mode,
                 backend=args.backend,
             )
             _append_log(args.log, record)
@@ -353,6 +356,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point returning process exit code."""
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.cache_mode and args.backend != "local":
+        parser.error("--cache-mode requires --backend local")
 
     if args.distill_input is not None and args.distill_output is None:
         print("Error: --distill-output is required when --distill-input is set.", file=sys.stderr)
@@ -415,6 +420,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         telemetry=telemetry,
         profile=args.profile,
         case_id=args.case_id,
+        cache_mode=args.cache_mode,
         backend=args.backend,
     )
     _append_log(args.log, record)

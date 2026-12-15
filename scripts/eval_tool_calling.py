@@ -12,7 +12,8 @@ from typing import Any
 from n12_agent.agent import run_diagnostic
 from n12_agent.backends import build_model
 from n12_agent.plan import summary_matches, compare, event_batches, evidence_matches
-from n12_agent.schemas import Profile, RunRecord
+from n12_agent.prompts import PROFILES
+from n12_agent.schemas import CacheMode, Profile, RunRecord
 from n12_agent.telemetry import ReplayTelemetry
 
 
@@ -66,6 +67,10 @@ def score_record(record: RunRecord, case: dict[str, Any]) -> dict[str, Any]:
         "elapsed_ms": record.elapsed_ms,
         "prompt_tokens": record.prompt_tokens,
         "completion_tokens": record.completion_tokens,
+        "cache_mode": record.cache_mode,
+        "cache_turns": record.cache_turns,
+        "cached_tokens": record.cached_tokens,
+        "prefill_tokens": record.prefill_tokens,
     }
 
 
@@ -105,6 +110,7 @@ def evaluate_cases(
     profile: Profile = "base",
     backend: str = "local",
     log_path: Path | None = None,
+    cache_mode: CacheMode | None = None,
 ) -> dict[str, Any]:
     """Run all cases and return overall + per-query_type Tool-Calling metrics."""
     results: list[dict[str, Any]] = []
@@ -131,6 +137,7 @@ def evaluate_cases(
                 profile=profile,
                 case_id=case.get("case_id"),
                 backend=backend,
+                cache_mode=cache_mode,
                 group_id=case.get("group_id"),
             )
             scored = score_record(record, case)
@@ -177,7 +184,8 @@ def main() -> int:
     parser.add_argument(
         "--backend", choices=("local", "deepseek", "test"), default="local"
     )
-    parser.add_argument("--profile", choices=("base", "prompt", "lora"), default="base")
+    parser.add_argument("--profile", choices=PROFILES, default="base")
+    parser.add_argument("--cache-mode", choices=("off", "within", "prefix"))
     parser.add_argument("--model", default=None)
     parser.add_argument("--model-port", type=int, default=8080)
     parser.add_argument("--base-url", default=None)
@@ -204,6 +212,7 @@ def main() -> int:
         profile=args.profile,
         backend=args.backend,
         log_path=args.log,
+        cache_mode=args.cache_mode,
     )
     print(json.dumps(summary, indent=2))
     return 0

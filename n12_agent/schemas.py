@@ -6,7 +6,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
-Profile = Literal["base", "prompt", "lora"]
+CacheMode = Literal["off", "within", "prefix"]
+Profile = Literal["base", "prompt", "lora", "grounded"]
 
 DiagnosisStatus = Literal[
     "healthy",
@@ -104,6 +105,10 @@ class RunRecord(BaseModel):
     elapsed_ms: float
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
+    cache_mode: CacheMode | None = None
+    cached_tokens: int | None = None
+    prefill_tokens: int | None = None
+    cache_turns: list[dict[str, int]] = Field(default_factory=list)
     tool_calls: int = 0
     retries: int = 0
     outcome: Outcome

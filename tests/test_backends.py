@@ -13,6 +13,7 @@ from n12_agent.backends import (
 def test_local_backend_targets_loopback_llama_server():
     model, resolved_name = build_model("local", model_name="Qwen3-1.7B", local_port=8080)
     assert isinstance(model, OpenAIChatModel)
+    assert model.profile["supports_json_object_output"] is False
     assert resolved_name == "Qwen3-1.7B"
     assert model.base_url == "http://127.0.0.1:8080/v1/"
 

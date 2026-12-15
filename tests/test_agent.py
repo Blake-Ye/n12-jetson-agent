@@ -557,3 +557,19 @@ def test_agent_failure_preserves_retries_and_intermediate_events():
     assert any(ev.get("role") == "tool" for ev in record.events)
 
 
+
+
+def test_cache_scope_and_token_accounting():
+    from n12_agent.agent import _cache_record, _cache_settings
+    from pydantic_ai.messages import ModelResponse, TextPart
+    from pydantic_ai.usage import RequestUsage
+    for mode, expected in [("off", [False, False]), ("within", [False, True]), ("prefix", [True, True])]:
+        assert [_cache_settings(mode, n)["extra_body"]["cache_prompt"] for n in (1, 2)] == expected
+    messages = [ModelResponse(parts=[TextPart("ok")],
+                  usage=RequestUsage(input_tokens=n, cache_read_tokens=c))
+                for n, c in ((100, 0), (130, 99))]
+    record = _cache_record("within", messages)
+    assert record["cached_tokens"] == 99
+    assert record["prefill_tokens"] == 131
+    assert _cache_record(None, messages) == {}
+    assert _cache_record("off", []) == {"cache_mode": "off"}
