@@ -39,6 +39,7 @@ class ToolUnavailable(Exception):
     """Raised when a read-only telemetry probe is unconfigured or unavailable."""
 
 
+# Both data sources expose these six methods, so the agent never needs device-specific code.
 @runtime_checkable
 class Telemetry(Protocol):
     """Common interface implemented by both live Jetson and synthetic replay sources."""
@@ -142,6 +143,7 @@ _SCENARIO_LOGS: dict[str, list[str]] = {
 }
 
 
+# Start from a repeatable scenario and override only the fields supplied by the case.
 @dataclass(frozen=True)
 class ReplayTelemetry:
     """Deterministic synthetic telemetry covering all 6 scenarios plus isolated snapshots."""
@@ -156,6 +158,7 @@ class ReplayTelemetry:
         if self.snapshot is not None:
             object.__setattr__(self, "snapshot", copy.deepcopy(self.snapshot))
 
+    # Accept flat and nested snapshots. An explicit failure must not fall back to healthy readings.
     def _resolve_snapshot(
         self,
         method_name: str,
@@ -352,6 +355,7 @@ class ReplayTelemetry:
         }
 
 
+# Live probes read the board. The operator supplies the service port, PID and log path.
 @dataclass(frozen=True)
 class JetsonTelemetry:
     """Strictly read-only live Linux/Jetson telemetry collector (zero sudo, zero mutations)."""
@@ -380,6 +384,7 @@ class JetsonTelemetry:
             raise ToolUnavailable(f"Process {self.pid} stat is unavailable: {exc}") from exc
         return utime, stime, num_threads, starttime
 
+    # Distinguish missing configuration from an actual connection failure or an HTTP error.
     def get_service_health(self) -> dict[str, Any]:
         if self.health_port is None:
             raise ToolUnavailable("Health port is unconfigured")
@@ -405,6 +410,7 @@ class JetsonTelemetry:
         state = "responding" if 200 <= status < 300 else "http_error"
         return {"state": state, "http_status": status, "latency_ms": latency_ms}
 
+    # Sample RSS repeatedly: one large reading alone cannot establish growth.
     def get_process_memory_history(self, samples: int = 5) -> dict[str, Any]:
         if self.pid is None:
             raise ToolUnavailable("Target PID is unconfigured")
@@ -447,6 +453,7 @@ class JetsonTelemetry:
                 break
         return gpu_load, gpu_freq_mhz
 
+    # Read the labeled power rails separately so the total is distinguishable from its components.
     def _read_ina3221_power_mw(self) -> dict[str, int]:
         rails: dict[str, int] = {}
         hwmon_root = _SYS_ROOT / "class/hwmon"
@@ -497,6 +504,7 @@ class JetsonTelemetry:
                 return line.split(":", 1)[1].strip()
         return None
 
+    # Combine device utilization, clocks and power into one observation.
     def get_gpu_and_power(self) -> dict[str, Any]:
         gpu_load, gpu_freq_mhz = self._read_gpu_load_and_freq()
         power_mw = self._read_ina3221_power_mw()
@@ -513,6 +521,7 @@ class JetsonTelemetry:
             "power_mode": self._read_power_mode(),
         }
 
+    # Collect board-wide readings, keeping each thermal zone separate.
     def get_jetson_status(self) -> dict[str, Any]:
         loadavg_path = _PROC_ROOT / "loadavg"
         meminfo_path = _PROC_ROOT / "meminfo"
@@ -569,6 +578,7 @@ class JetsonTelemetry:
             "nvme_temp_c": nvme_temp_c,
         }
 
+    # Rank the process snapshot by the requested metric before applying the row limit.
     def get_top_processes(
         self, by: Literal["cpu", "rss"] = "cpu", limit: int = 5
     ) -> dict[str, Any]:
@@ -613,6 +623,7 @@ class JetsonTelemetry:
         entries.sort(key=lambda item: item[sort_field], reverse=True)
         return {"by": by, "limit": n, "processes": entries[:n]}
 
+    # Bound the returned lines and count severity only within this window.
     def get_service_logs_tail(self, lines: int = 20) -> dict[str, Any]:
         if self.log_path is None:
             raise ToolUnavailable("Service log path is unconfigured")

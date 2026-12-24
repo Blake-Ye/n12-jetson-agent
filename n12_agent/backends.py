@@ -62,6 +62,7 @@ def build_model(
         return OpenAIChatModel(resolved_name, provider=provider,
                                profile={"supports_json_object_output": False}), resolved_name
 
+    # Only the remote teacher needs credentials. Local tests can run without a key.
     if backend == "deepseek":
         _load_dotenv()
         raw_key = (
@@ -79,3 +80,56 @@ def build_model(
         return TestModel(), "test-model"
 
     raise ValueError(f"Unsupported backend: {backend!r}. Expected one of: local, deepseek, test")
+
+
+# Each offline case fixes the probes, action and reply. No model server is involved.
+_TEST_CASES = {
+    "healthy": (
+        ["get_service_health"], "none",
+        "Health endpoint responds normally and system readings are healthy.",
+    ),
+    "memory_growth": (
+        ["get_process_memory_history"], "inspect_memory",
+        "Target process RSS increased steadily across the sampled window.",
+    ),
+    "service_unresponsive": (
+        ["get_service_health"], "inspect_service",
+        "Local service health endpoint timed out and is unresponsive.",
+    ),
+    "high_load": (
+        ["get_gpu_and_power", "get_top_processes"], "inspect_hardware",
+        "Sustained high CPU and GPU load observed without thermal warning.",
+    ),
+    "thermal_warning": (
+        ["get_jetson_status"], "inspect_hardware",
+        "Jetson thermal zones exceeded 80C threshold.",
+    ),
+    "info": (
+        [], "none",
+        "Read-only diagnostic agent ready; no telemetry probes were needed.",
+    ),
+}
+
+
+def configure_test_model(model: Any, telemetry_kind: str, scenario: str) -> None:
+    if not isinstance(model, TestModel) or model.custom_output_args is not None:
+        return
+    # A scripted reply cannot judge real hardware, even if a live probe succeeds.
+    if telemetry_kind == "jetson":
+        model.call_tools = ["get_jetson_status"]
+        model.custom_output_args = {
+            "status": "unresolved",
+            "action_code": "collect_more_data",
+            "evidence_ids": [],
+            "summary": "Offline test model completed live-probe placeholder run.",
+        }
+        return
+    status = scenario if scenario in _TEST_CASES else "healthy"
+    tools, action, summary = _TEST_CASES[status]
+    model.call_tools = list(tools)
+    model.custom_output_args = {
+        "status": status,
+        "action_code": action,
+        "evidence_ids": [f"E{i:03d}" for i in range(1, len(tools) + 1)],
+        "summary": summary,
+    }

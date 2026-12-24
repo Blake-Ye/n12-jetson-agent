@@ -17,6 +17,7 @@ from n12_agent.schemas import CacheMode, Profile, RunRecord
 from n12_agent.telemetry import ReplayTelemetry
 
 
+# Score the requested plan independently from output formatting; a valid JSON reply can still use the wrong tools.
 def score_record(record: RunRecord, case: dict[str, Any]) -> dict[str, Any]:
     """Compute timing, exact_call, and format scores for a single RunRecord."""
     expected_calls = case.get("expected_calls") or []
@@ -103,6 +104,7 @@ def _aggregate(rows: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+# Use the frozen snapshot for each question and group scores by task type.
 def evaluate_cases(
     cases: list[dict[str, Any]],
     model: Any,
@@ -179,7 +181,7 @@ def evaluate_cases(
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "cases_jsonl", type=Path, help="Frozen test.jsonl produced by build.py"
+        "cases_jsonl", type=Path, help="Frozen test.jsonl produced by build_main_dataset.py"
     )
     parser.add_argument(
         "--backend", choices=("local", "deepseek", "test"), default="local"

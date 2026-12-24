@@ -60,6 +60,7 @@ Final answer immediately: {"status":"unresolved","action_code":"collect_more_dat
 Only the user's explicit condition can authorize a follow-up tool. Otherwise the next response after tool results is always the final JSON."""
 
 
+# Hold the prompt fixed for Base vs LoRA so changing the weights is the intervention.
 def build_system_prompt(profile: Profile, model_name: str) -> str:
     """Return the controlled system prompt for ``profile``.
 

@@ -2,6 +2,61 @@
 
 A **strictly read-only PydanticAI diagnostic agent** running on **NVIDIA Jetson Orin Nano Super 8GB** (7.2 GiB unified memory, CUDA `llama-server`) for the N12 energy-efficiency and training-payback experiment: comparing **Base**, **Prompt**, and **LoRA** profiles on the same small model backbone.
 
+## File guide
+
+### `platforms/jetson/agent_and_chat/`
+
+| File | Purpose |
+|---|---|
+| [pyproject.toml](pyproject.toml) | Define the agent package, Python requirements and development dependencies. |
+| [uv.lock](uv.lock) | Pin the versions installed by uv for the agent and CLI. |
+| [.env.example](.env.example) | Show optional backend settings for local development. |
+| [.gitignore](.gitignore) | Keep local credentials, weights and runtime output out of Git. |
+
+### `platforms/jetson/agent_and_chat/n12_agent/`
+
+| File | Purpose |
+|---|---|
+| [__init__.py](n12_agent/__init__.py) | Export the public types, prompt builder and evidence validator. |
+| [__main__.py](n12_agent/__main__.py) | Parse CLI options and route a request to one diagnosis or an interactive session. |
+| [agent.py](n12_agent/agent.py) | Register six tools, run one diagnosis, validate citations and record the trace. |
+| [backends.py](n12_agent/backends.py) | Build the local or remote client, or supply a scripted offline test model. |
+| [prompts.py](n12_agent/prompts.py) | Choose the system instructions for each profile. Base and LoRA share a prompt. |
+| [schemas.py](n12_agent/schemas.py) | Define the diagnosis, observations and run log; reject unsupported evidence IDs. |
+| [telemetry.py](n12_agent/telemetry.py) | Implement the same six probes for replay snapshots and live Jetson readings. |
+| [plan.py](n12_agent/plan.py) | Score tool names, arguments, dependencies, citations and summary content against a case. |
+
+### `platforms/jetson/agent_and_chat/n12_chat/`
+
+| File | Purpose |
+|---|---|
+| [__init__.py](n12_chat/__init__.py) | Mark the terminal interface as a separate Python package. |
+| [chat_session.py](n12_chat/chat_session.py) | Route slash commands, run new questions and review the previous diagnosis. |
+| [terminal_window.py](n12_chat/terminal_window.py) | Draw the scrollable terminal, edit input and select a model by number or arrow keys. |
+| [tool_catalog.py](n12_chat/tool_catalog.py) | Answer capability questions locally and flag missing probe settings. |
+| [tool_chain.py](n12_chat/tool_chain.py) | Match tool starts to results by evidence ID and replay each round without new probes. |
+
+### `platforms/jetson/agent_and_chat/scripts/`
+
+| File | Purpose |
+|---|---|
+| [eval_tool_calling.py](scripts/eval_tool_calling.py) | Evaluate agent traces against frozen replay cases and summarize their scores. |
+| [start_server.sh](scripts/start_server.sh) | Start the standalone development server on port 8080 with Q8 KV cache by default. |
+
+### `platforms/jetson/agent_and_chat/tests/`
+
+| File | Purpose |
+|---|---|
+| [conftest.py](tests/conftest.py) | Isolate tests from local environment files. |
+| [test_agent.py](tests/test_agent.py) | Check the diagnostic loop, retries, tool records and evidence validation. |
+| [test_backends.py](tests/test_backends.py) | Check model selection and backend configuration. |
+| [test_cli.py](tests/test_cli.py) | Check command routing, plain chat, tool traces and error reporting. |
+| [test_eval_tool_calling.py](tests/test_eval_tool_calling.py) | Check replay scoring and aggregation. |
+| [test_schemas_and_prompts.py](tests/test_schemas_and_prompts.py) | Check structured outputs, evidence rules and prompt profiles. |
+| [test_telemetry.py](tests/test_telemetry.py) | Check replay and device probe behavior using controlled inputs. |
+
+Run [python -m n12_agent](n12_agent/__main__.py) for a single diagnosis or add `--chat` for an interactive session. The parent N12 project collects teacher trajectories and builds datasets. Frigg handles LoRA training and GGUF export.
+
 ## Six read-only tools
 
 The agent returns JSON with status, action, evidence IDs and a summary. Base and LoRA share the short prompt. Prompt adds thresholds and examples. The replay engine and the closed-loop evaluator use the same six tools.
@@ -24,12 +79,12 @@ The agent returns JSON with status, action, evidence IDs and a summary. Base and
 | Backend | Target Runtime | Default Model | Configuration |
 | --- | --- | --- | --- |
 | `local` | Jetson Orin CUDA `llama-server` (`http://127.0.0.1:<port>/v1`) | `Qwen3-1.7B` | `--model`, `--model-port` (default `8080`), `--base-url` |
-| `deepseek` | DeepSeek OpenAI-compatible API (`https://api.deepseek.com/v1`) | `deepseek-v4-flash` (or `--model deepseek-flash`) | `DEEPSEEK_API_KEY` env var (or `--api-key`), optional `DEEPSEEK_BASE_URL` / `--base-url` |
+| `deepseek` | DeepSeek OpenAI-compatible API (`https://api.deepseek.com/v1`) | `deepseek-chat` (override with `DEEPSEEK_MODEL` or `--model`) | `DEEPSEEK_API_KEY` env var (or `--api-key`), optional `DEEPSEEK_BASE_URL` / `--base-url` |
 | `test` | Offline PydanticAI `TestModel` | `test-model` | Zero-cost local integration and unit testing |
 
 ## Local Development & Testing
 
-Run from the repository root (`Jetson/`). Requires Python `>=3.10` and `pydantic-ai-slim[openai]` (plus `pytest` for tests):
+Run from the agent submodule root. Requires Python `>=3.10` and `pydantic-ai-slim[openai]` (plus `pytest` for tests):
 
 ```bash
 # Run the full offline test suite
@@ -46,6 +101,14 @@ mkdir -p outputs
   --backend test --telemetry replay --scenario service_unresponsive \
   --case-id demo-001 --pretty --trace --log outputs/requests.jsonl
 ```
+
+## Terminal chat
+
+Run `.venv/bin/python -m n12_agent --chat --backend test` for an offline session. Use `--plain` for a line prompt. With a terminal, use ↑/↓ for history, PgUp/PgDn to scroll, Ctrl+U to clear input, and Ctrl+D on an empty line to exit.
+
+- `/tools`, `how many tools do you have?` and `你有几个工具？` show the six read-only tools and missing target arguments locally. Single-shot catalog answers use `backend=builtin`; chat help commands do not enter the diagnostic JSONL.
+- `/status` displays the current configuration. `/last` shows evidence, `/again` reruns the last diagnosis with fresh telemetry, and `/chain` replays the last tool sequence without running it again. English chat displays calls, arguments and readings grouped by round by default. Hide them with `/trace off` or `--no-trace`. Each diagnostic request is independent. Use `/help`, `/clear` and `/quit` to manage the session.
+- In the parent N12 deployment, use `cd ~/projects/N12` then `./chat` on Orin (port 18080). Use `/models` or `./chat models` to pick installed weights with ↑/↓, PgUp/PgDn or a full ID, Enter to apply, Esc to cancel. `/m 2` and `/m 1.7b-q8` select the same Balanced LoRA model. `/m 11` selects 1.7B Branch Q8. `./chat list` shows all 27 presets plus unconfigured GGUF files, without switching. The standalone client below uses port 8080 by default. Its `--model` flag sets a request alias; it does not load a GGUF.
 
 ## Jetson Local `llama-server` & Live Telemetry
 
@@ -78,10 +141,13 @@ Compare `base`, `prompt`, and `lora` on replay or live read-only Jetson telemetr
 
 ## Dataset and evaluation
 
-Use the [N12 workflow](../README.md) to build the frozen splits, train on Frigg, and compare the models. For deployment replay, start the matching model server and run this command from Jetson.
+In the parent N12 repository, build the frozen splits with `./n12 build`, then train and evaluate on Frigg. For agent replay, use the command matching your layout and the resident server.
 
 ```bash
-.venv/bin/python -m scripts.eval_tool_calling ../references/llm-tool-use-ft/data/sft_qwen3/test.jsonl --profile base --log outputs/base.jsonl
+# Parent repository, from platforms/jetson/agent_and_chat/ with the standalone server
+.venv/bin/python -m scripts.eval_tool_calling ../../data_generation/data/v6/test.jsonl --profile base --log outputs/base.jsonl
+# Deployed Orin, from ~/projects/N12 with the original Qwen3-1.7B Q4 server
+.venv/bin/python -m scripts.eval_tool_calling data/v6/test.jsonl --model-port 18080 --profile base --log outputs/base.jsonl
 ```
 
 Use the same model for base and prompt. Switch to the merged model before selecting lora. Tool sets ignore order. The plan metric also checks arguments, multiplicity and required dependencies. Keep board measurements separate from workstation measurements.

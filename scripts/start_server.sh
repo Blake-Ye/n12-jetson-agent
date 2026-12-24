@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# This standalone development server has its own defaults, separate from board experiments.
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LLAMA_SERVER="${LLAMA_SERVER:-$ROOT_DIR/runtime/llama-cuda-b12782/llama-b12782/llama-server}"
 MODEL_PATH="${MODEL_PATH:-$ROOT_DIR/models/qwen3-1.7b/Qwen3-1.7B-Q4_K_M.gguf}"

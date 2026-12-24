@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -36,18 +36,8 @@ ToolName = Literal[
     "get_service_logs_tail",
 ]
 
-TOOL_NAMES: tuple[ToolName, ...] = (
-    "get_service_health",
-    "get_process_memory_history",
-    "get_gpu_and_power",
-    "get_jetson_status",
-    "get_top_processes",
-    "get_service_logs_tail",
-)
-
-# Compatibility re-export for n12_agent.__init__; composite macro checks are removed.
-CheckName = ToolName
-CHECK_NAMES: tuple[ToolName, ...] = TOOL_NAMES
+# Keep the CLI catalog in the same order as the allowed tool names.
+TOOL_NAMES: tuple[ToolName, ...] = get_args(ToolName)
 
 SCENARIOS: tuple[str, ...] = (
     "healthy",
@@ -61,6 +51,7 @@ SCENARIOS: tuple[str, ...] = (
 Outcome = Literal["answered", "replied", "unresolved", "failed"]
 
 
+# An attempt has an ID even when it failed. Only successful IDs can support a claim.
 class ToolObservation(BaseModel):
     """Structured record of a single read-only telemetry tool call."""
 
@@ -73,6 +64,7 @@ class ToolObservation(BaseModel):
     error: str | None = None
 
 
+# The model proposes a diagnosis and an action code. No action is executed.
 class DiagnosisOutput(BaseModel):
     """Structured final output returned by the diagnostic agent."""
 
@@ -90,6 +82,7 @@ class DiagnosisOutput(BaseModel):
         return trimmed
 
 
+# Store the short path for scoring alongside full readings and messages for review.
 class RunRecord(BaseModel):
     """Complete execution trace and energy-experiment telemetry for a single run."""
 
@@ -119,6 +112,7 @@ class RunRecord(BaseModel):
     events: list[dict[str, Any]] = Field(default_factory=list)
 
 
+# This checks citation validity. Comparing a plan with a gold answer is a separate evaluation step.
 def validate_diagnosis_evidence(
     diagnosis: DiagnosisOutput,
     available_evidence_ids: set[str],

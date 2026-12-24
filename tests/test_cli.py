@@ -7,10 +7,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
-from pydantic_ai.models.function import AgentInfo, FunctionModel
-
-from n12_agent.prompts import build_system_prompt
+from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.models.function import FunctionModel
 
 
 _JETSON_ROOT = Path(__file__).resolve().parent.parent
@@ -133,102 +131,87 @@ def test_cli_chat_mode(tmp_path: Path):
     assert json.loads(lines[0])["question"] == "Check service health."
 
 
-def test_cli_distill_with_json_and_jsonl(tmp_path: Path, monkeypatch):
-    from n12_agent import __main__ as cli_main
-
-    cases = [
-        {
-            "case_id": "d-001",
-            "group_id": "g-001",
-            "question": "Check service health.",
-            "scenario": "healthy",
-            "expected_status": "healthy",
-            "required_tools": ["get_service_health"],
-        }
-    ]
-    input_json = tmp_path / "cases.json"
-    input_json.write_text(json.dumps(cases, ensure_ascii=False), encoding="utf-8")
-    output_jsonl = tmp_path / "sft.jsonl"
-
-    def fake_teacher(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        if len(messages) == 1:
-            return ModelResponse(parts=[ToolCallPart("get_service_health", {})])
-        return ModelResponse(
-            parts=[
-                TextPart(
-                    json.dumps(
-                        {
-                            "status": "healthy",
-                            "action_code": "none",
-                            "evidence_ids": ["E001"],
-                            "summary": "Health endpoint returned 200 OK.",
-                        },
-                        ensure_ascii=False,
-                    )
-                )
-            ]
-        )
-
-    monkeypatch.setattr(
-        cli_main,
-        "build_model",
-        lambda *args, **kwargs: (FunctionModel(fake_teacher), "deepseek-v4.1-flash"),
-    )
-
-    exit_code = cli_main.main(
-        [
-            "--backend",
-            "deepseek",
-            "--distill-input",
-            str(input_json),
-            "--distill-output",
-            str(output_jsonl),
-            "--student-model",
-            "Qwen3-1.7B",
-        ]
-    )
-    assert exit_code == 0
-    rows = [json.loads(line) for line in output_jsonl.read_text(encoding="utf-8").splitlines()]
-    assert len(rows) == 1
-    assert rows[0]["case_id"] == "d-001"
-    assert rows[0]["group_id"] == "g-001"
-    assert rows[0]["student_model"] == "Qwen3-1.7B"
-    assert rows[0]["messages"][0]["content"] == build_system_prompt("base", "Qwen3-1.7B")
-
-
-def test_cli_distill_subprocess_jsonl(tmp_path: Path):
-    input_jsonl = tmp_path / "cases.jsonl"
-    input_jsonl.write_text(
-        json.dumps(
-            {
-                "case_id": "d-test-1",
-                "question": "Check service health.",
-                "scenario": "healthy",
-                "expected_status": "healthy",
-            },
-            ensure_ascii=False,
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-    output_jsonl = tmp_path / "out.jsonl"
-    proc = _run_cli(
-        [
-            "--backend",
-            "test",
-            "--distill-input",
-            str(input_jsonl),
-            "--distill-output",
-            str(output_jsonl),
-        ]
-    )
+def test_chat_initial_question_replay_and_commands(tmp_path):
+    log = tmp_path / "turns.jsonl"
+    proc = _run_cli(["--chat", "--backend", "test", "--case-id", "demo",
+                     "--log", str(log), "Check service health."],
+                    "/last\n/tools\n/trace on\n/again\n/clear\n/quit\n")
     assert proc.returncode == 0, proc.stderr
-    stats = json.loads(proc.stdout)
-    assert stats["total"] == 1
-    assert stats["accepted"] + stats["rejected"] == 1
+    turns = [json.loads(s) for s in log.read_text().splitlines()]
+    assert [t["case_id"] for t in turns] == ["demo-1", "demo-2"]
+    assert turns[0]["run_id"] != turns[1]["run_id"]
+    assert turns[0]["question"] == turns[1]["question"] == "Check service health."
+    assert "http_status" in proc.stdout and "\x1b" not in proc.stdout
 
 
-def test_cli_error_exit_codes(tmp_path: Path):
+def test_tool_questions_are_local_and_distinguish_missing_targets(monkeypatch, capsys):
+    from n12_agent import __main__ as cli
+    from n12_agent.schemas import TOOL_NAMES
+    monkeypatch.setattr(cli, "build_model", lambda **kw: (_ for _ in ()).throw(AssertionError()))
+    for question in ("how many tools do you have?", "你有几个工具？", "what can you do"):
+        assert cli.main([question, "--telemetry", "jetson", "--pid", "1"]) == 0
+        record = json.loads(capsys.readouterr().out)
+        assert record["backend"] == "builtin" and record["tool_calls"] == 0
+        text = record["diagnosis"]["summary"]
+        assert all(tool in text for tool in TOOL_NAMES)
+        assert "--health-port" in text and "--log-path" in text and "--pid" not in text
+
+
+def test_chat_preserves_real_diagnostic_requests_and_rejects_typos():
+    proc = _run_cli(["--backend", "test", "--chat"],
+                    "/modle 2\nHow many tools do you have and check service health?\n/q\n")
+    assert proc.returncode == 1 and "/help" in proc.stderr
+    assert proc.stdout.count("healthy") >= 1 and "I have 6" not in proc.stdout
+
+
+def test_live_tool_chain_groups_calls_and_replays_without_rerunning(monkeypatch, capsys):
+    import io
+    from n12_agent import __main__ as cli
+
+    calls = []
+
+    def model(messages, info):
+        calls.append(len(messages))
+        if len(calls) == 1:
+            return ModelResponse(parts=[ToolCallPart("get_gpu_and_power", {}),
+                                        ToolCallPart("get_service_health", {})])
+        if len(calls) == 2:
+            return ModelResponse(parts=[ToolCallPart("get_top_processes", {"limit": 2})])
+        return ModelResponse(parts=[TextPart(json.dumps({
+            "status": "healthy", "action_code": "none", "summary": "Service is healthy.",
+            "evidence_ids": ["E001", "E002", "E003"],
+        }))])
+
+    monkeypatch.setattr(cli, "build_model", lambda **kw: (FunctionModel(model), "fake"))
+    monkeypatch.setattr(sys, "stdin", io.StringIO("Check the board.\n/chain\n/q\n"))
+    assert cli.main(["--chat", "--backend", "test"]) == 0
+    text = capsys.readouterr().out
+    assert len(calls) == 3
+    assert text.count("Round 1") == text.count("Round 2") == 2
+    assert text.index("get_service_health") < text.index("Round 2") < text.index("limit=2")
+    assert text.index("GPU 16.0%") < text.index("Service is healthy.")
+    assert "HTTP 200" in text
+
+
+def test_hidden_chain_still_available_on_request():
+    proc = _run_cli(["--backend", "test", "--chat", "--no-trace"], "Check.\n/chain\n/q\n")
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.count("get_service_health()") == 1
+    assert proc.stdout.index("/chain") < proc.stdout.index("HTTP 200")
+
+
+def test_cli_rejects_ignored_or_invalid_options_before_startup():
+    import pytest
+    from n12_agent.__main__ import main
+    for bad in (["--health-port", "0"], ["--pid", "-3"], ["--model-port", "65536"],
+                ["--plain"], ["--distill-output", "unused"],
+                ["--distill-input", "ignored", "--distill-output", "out", "--chat"]):
+        with pytest.raises(SystemExit) as exc:
+            main(bad)
+        assert exc.value.code == 2
+
+
+def test_missing_deepseek_key_exits_one():
     # Missing DEEPSEEK_API_KEY
     proc_key = subprocess.run(
         [sys.executable, "-m", "n12_agent", "Check service health.", "--backend", "deepseek"],
@@ -240,26 +223,6 @@ def test_cli_error_exit_codes(tmp_path: Path):
     )
     assert proc_key.returncode == 1
     assert "DEEPSEEK_API_KEY" in proc_key.stderr
-
-    # Missing --distill-output
-    cases_file = tmp_path / "cases.json"
-    cases_file.write_text("[]", encoding="utf-8")
-    proc_no_out = _run_cli(["--backend", "test", "--distill-input", str(cases_file)])
-    assert proc_no_out.returncode == 1
-
-    # Non-existent --distill-input
-    proc_missing = _run_cli(
-        [
-            "--backend",
-            "test",
-            "--distill-input",
-            str(tmp_path / "missing.jsonl"),
-            "--distill-output",
-            str(tmp_path / "out.jsonl"),
-        ]
-    )
-    assert proc_missing.returncode == 1
-
 
 def test_cli_failed_run_exits_one_and_jetson_test_exits_zero(tmp_path: Path, monkeypatch):
     from n12_agent import __main__ as cli_main

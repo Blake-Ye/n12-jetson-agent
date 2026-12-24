@@ -43,13 +43,17 @@ from n12_agent.schemas import (
 )
 from n12_agent.telemetry import Telemetry, ToolUnavailable
 
+ToolProgress = Callable[[int, str, str, dict[str, Any], ToolObservation | None], None]
 
+
+# One question owns one evidence counter. Parallel probes may finish out of order.
 @dataclass
 class JetsonDeps:
     """Per-run dependency container holding telemetry source and recorded observations."""
 
     telemetry: Telemetry
     observations: list[ToolObservation] = field(default_factory=list)
+    progress: ToolProgress | None = None
     _counter: int = field(default=0, init=False, repr=False, compare=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
 
@@ -76,40 +80,42 @@ class JetsonDeps:
             return sorted(self.observations, key=_sort_key)
 
 
+# Allocate the ID before probing so the UI can match each completion to its request.
 def _record_tool_call(
-    deps: JetsonDeps,
+    ctx: RunContext[JetsonDeps],
     tool_name: str,
     arguments: dict[str, Any],
     fn: Callable[[], dict[str, Any]],
 ) -> dict[str, Any]:
     """Execute a read-only telemetry tool, record a ToolObservation, and return its payload."""
+    deps = ctx.deps
     evidence_id = deps.next_evidence_id()
     source = getattr(deps.telemetry, "source", "unknown")
+    if deps.progress:
+        # PydanticAI runs synchronous tools in AnyIO workers. Keep all terminal
+        # output on the event-loop thread, including concurrent tool requests.
+        from anyio.from_thread import run_sync
+        run_sync(deps.progress, ctx.run_step, evidence_id, tool_name, arguments, None)
+    # Preserve failed attempts in the trace, but never return invented readings.
+    error = None
     try:
         data = fn()
     except (ToolUnavailable, OSError, ValueError) as exc:
-        error_msg = str(exc) if isinstance(exc, ToolUnavailable) else f"{type(exc).__name__}: {exc}"
-        observation = ToolObservation(
-            evidence_id=evidence_id,
-            tool=tool_name,
-            arguments=arguments,
-            ok=False,
-            source=source,
-            data={},
-            error=error_msg,
-        )
-    else:
-        observation = ToolObservation(
-            evidence_id=evidence_id,
-            tool=tool_name,
-            arguments=arguments,
-            ok=True,
-            source=source,
-            data=data,
-            error=None,
-        )
+        data = {}
+        error = str(exc) if isinstance(exc, ToolUnavailable) else f"{type(exc).__name__}: {exc}"
 
+    observation = ToolObservation(
+        evidence_id=evidence_id,
+        tool=tool_name,
+        arguments=arguments,
+        ok=error is None,
+        source=source,
+        data=data,
+        error=error,
+    )
     deps.add_observation(observation)
+    if deps.progress:
+        run_sync(deps.progress, ctx.run_step, evidence_id, tool_name, arguments, observation)
     return observation.model_dump(exclude_none=True)
 
 
@@ -133,6 +139,7 @@ def _adapt_model_for_prompted_output(model: Any) -> Any:
     return model
 
 
+# Within-question reuse starts on turn two. Prefix reuse also covers the first turn.
 def _cache_settings(mode: CacheMode, step: int):
     return {"temperature": 0.0, "max_tokens": 256, "extra_body": {
         "cache_prompt": mode == "prefix" or (mode == "within" and step > 1),
@@ -140,6 +147,7 @@ def _cache_settings(mode: CacheMode, step: int):
     }}
 
 
+# Only subtract cache hits when every turn reports consistent token counts.
 def _cache_record(mode, messages):
     if mode is None:
         return {}
@@ -171,15 +179,12 @@ def create_agent(
         retries=retries,
     )
 
+    # These six signatures and docstrings become the model-visible tool definitions.
+    # The telemetry object chooses replay or live readings without changing the schema.
     @agent.tool
     def get_service_health(ctx: RunContext[JetsonDeps]) -> dict[str, Any]:
         """Check local HTTP service health endpoint responsiveness and latency."""
-        return _record_tool_call(
-            ctx.deps,
-            "get_service_health",
-            {},
-            ctx.deps.telemetry.get_service_health,
-        )
+        return _record_tool_call(ctx, "get_service_health", {}, ctx.deps.telemetry.get_service_health)
 
     @agent.tool
     def get_process_memory_history(
@@ -188,7 +193,7 @@ def create_agent(
     ) -> dict[str, Any]:
         """Sample target process RSS memory (KiB) over time to detect memory growth."""
         return _record_tool_call(
-            ctx.deps,
+            ctx,
             "get_process_memory_history",
             {"samples": samples},
             lambda: ctx.deps.telemetry.get_process_memory_history(samples=samples),
@@ -197,22 +202,12 @@ def create_agent(
     @agent.tool
     def get_gpu_and_power(ctx: RunContext[JetsonDeps]) -> dict[str, Any]:
         """Read Jetson GPU load, frequency, INA3221 power rails, and power mode."""
-        return _record_tool_call(
-            ctx.deps,
-            "get_gpu_and_power",
-            {},
-            ctx.deps.telemetry.get_gpu_and_power,
-        )
+        return _record_tool_call(ctx, "get_gpu_and_power", {}, ctx.deps.telemetry.get_gpu_and_power)
 
     @agent.tool
     def get_jetson_status(ctx: RunContext[JetsonDeps]) -> dict[str, Any]:
         """Read Jetson board load, available memory, disk usage, thermal zones, and fan RPM."""
-        return _record_tool_call(
-            ctx.deps,
-            "get_jetson_status",
-            {},
-            ctx.deps.telemetry.get_jetson_status,
-        )
+        return _record_tool_call(ctx, "get_jetson_status", {}, ctx.deps.telemetry.get_jetson_status)
 
     @agent.tool
     def get_top_processes(
@@ -222,7 +217,7 @@ def create_agent(
     ) -> dict[str, Any]:
         """List top host processes sorted by CPU percentage or RSS memory."""
         return _record_tool_call(
-            ctx.deps,
+            ctx,
             "get_top_processes",
             {"by": by, "limit": limit},
             lambda: ctx.deps.telemetry.get_top_processes(by=by, limit=limit),
@@ -235,12 +230,13 @@ def create_agent(
     ) -> dict[str, Any]:
         """Read the tail of the service log file along with error and warning counts."""
         return _record_tool_call(
-            ctx.deps,
+            ctx,
             "get_service_logs_tail",
             {"lines": lines},
             lambda: ctx.deps.telemetry.get_service_logs_tail(lines=lines),
         )
 
+    # Reject citations to failed or unknown probes and let the model retry within its budget.
     @agent.output_validator
     def _validate_output(
         ctx: RunContext[JetsonDeps],
@@ -261,6 +257,7 @@ def create_agent(
     return agent
 
 
+# Use the same tool definitions for teacher trajectories and interactive diagnosis.
 def export_openai_tools_schema(
     profile: Profile = "base",
     model_name: str = "Qwen3-1.7B",
@@ -315,6 +312,7 @@ def _count_retries(messages: list[ModelMessage]) -> int:
     return count
 
 
+# Preserve call IDs and round boundaries so a replay can pair requests with results.
 def _normalize_events(
     system_prompt: str,
     messages: list[ModelMessage],
@@ -427,6 +425,7 @@ def run_diagnostic(
     max_tool_calls: int = DEFAULT_MAX_TOOL_CALLS,
     max_requests: int = DEFAULT_MAX_REQUESTS,
     cache_mode: CacheMode | None = None,
+    progress: ToolProgress | None = None,
 ) -> RunRecord:
     """Execute one diagnostic run and return a complete RunRecord."""
     system_prompt = build_system_prompt(profile, model_name)
@@ -440,98 +439,56 @@ def run_diagnostic(
         profile=profile,
         retries=max_retries,
     )
-    deps = JetsonDeps(telemetry=telemetry)
+    deps = JetsonDeps(telemetry=telemetry, progress=progress)
     run_id = f"run-{uuid.uuid4().hex[:12]}"
     telemetry_source = getattr(telemetry, "source", "unknown")
 
+    # Bound both tool executions and model requests: an invalid reply can consume a turn without a probe.
     usage_limits = UsageLimits(
         tool_calls_limit=max_tool_calls,
         request_limit=max_requests,
     )
     started = time.perf_counter()
-    captured: list[Any] = []
+    captured: list[ModelMessage] = []
+    failure = None
     try:
         with capture_run_messages() as captured:
             result = agent.run_sync(question, deps=deps, usage_limits=usage_limits)
     except Exception as exc:
         elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
-        observations = deps.sorted_observations()
-        path = [
-            {
-                "evidence_id": obs.evidence_id,
-                "tool": obs.tool,
-                "arguments": obs.arguments,
-                "ok": obs.ok,
-            }
-            for obs in observations
-        ]
-        failure_retries = _count_retries(captured) if captured else 0
-        failure_events = (
-            _normalize_events(system_prompt, captured)
-            if captured
-            else [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": question},
-            ]
-        )
-        in_tokens = [
-            msg.usage.input_tokens
-            for msg in captured
-            if isinstance(msg, ModelResponse) and msg.usage.input_tokens is not None
-        ]
-        out_tokens = [
-            msg.usage.output_tokens
-            for msg in captured
-            if isinstance(msg, ModelResponse) and msg.usage.output_tokens is not None
-        ]
-        return RunRecord(
-            run_id=run_id,
-            case_id=case_id,
-            group_id=group_id,
-            profile=profile,
-            backend=backend,
-            model=model_name,
-            telemetry_source=telemetry_source,
-            system_prompt_sha256=system_prompt_sha256,
-            question=question,
-            elapsed_ms=elapsed_ms,
-            prompt_tokens=sum(in_tokens) if in_tokens else None,
-            completion_tokens=sum(out_tokens) if out_tokens else None,
-            tool_calls=len(observations),
-            retries=failure_retries,
-            outcome="failed",
-            path=path,
-            diagnosis=None,
-            failure={"type": type(exc).__name__, "message": str(exc)},
-            observations=observations,
-            events=failure_events,
-            **_cache_record(cache_mode, captured),
-        )
+        # A failed turn has no result object. Keep completed probes and partial usage.
+        messages = captured
+        failure = {"type": type(exc).__name__, "message": str(exc)}
+        diagnosis = None
+        usage = [m.usage for m in messages if isinstance(m, ModelResponse)]
+        inputs = [u.input_tokens for u in usage if u.input_tokens is not None]
+        outputs = [u.output_tokens for u in usage if u.output_tokens is not None]
+        prompt_tokens = sum(inputs) if inputs else None
+        completion_tokens = sum(outputs) if outputs else None
+    else:
+        elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        messages = result.all_messages()
+        diagnosis = result.output
+        prompt_tokens = result.usage.input_tokens
+        completion_tokens = result.usage.output_tokens
 
-    elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
-    usage = result.usage
-    messages = result.all_messages()
-    diagnosis = result.output
+    # An unresolved diagnosis is a valid reply; a failed run has no diagnosis.
     observations = deps.sorted_observations()
-    tool_calls_count = len(observations)
-
     outcome: Outcome
-    if tool_calls_count == 0 and diagnosis.status == "info":
+    if diagnosis is None:
+        outcome = "failed"
+    elif not observations and diagnosis.status == "info":
         outcome = "replied"
     elif diagnosis.status == "unresolved":
         outcome = "unresolved"
     else:
         outcome = "answered"
 
-    path = [
-        {
-            "evidence_id": obs.evidence_id,
-            "tool": obs.tool,
-            "arguments": obs.arguments,
-            "ok": obs.ok,
-        }
-        for obs in observations
-    ]
+    # Keep the question even if the backend failed before sending a request.
+    events = _normalize_events(system_prompt, messages, final_output=diagnosis)
+    if not messages and failure:
+        events.append({"role": "user", "content": question})
+    path = [obs.model_dump(include={"evidence_id", "tool", "arguments", "ok"}) for obs in observations]
 
     return RunRecord(
         run_id=run_id,
@@ -544,15 +501,15 @@ def run_diagnostic(
         system_prompt_sha256=system_prompt_sha256,
         question=question,
         elapsed_ms=elapsed_ms,
-        prompt_tokens=usage.input_tokens,
-        completion_tokens=usage.output_tokens,
-        tool_calls=tool_calls_count,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        tool_calls=len(observations),
         retries=_count_retries(messages),
         outcome=outcome,
         path=path,
         diagnosis=diagnosis,
-        failure=None,
+        failure=failure,
         observations=observations,
-        events=_normalize_events(system_prompt, messages, final_output=diagnosis),
+        events=events,
         **_cache_record(cache_mode, messages),
     )

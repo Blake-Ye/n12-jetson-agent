@@ -7,92 +7,32 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Sequence
 
 # Disable the PydanticAI welcome banner before importing pydantic_ai modules so
 # stdout remains valid machine-readable JSON when --pretty is not set.
 os.environ.setdefault("PYDANTIC_AI_NO_BANNER", "1")
 
-from pydantic_ai.models.test import TestModel  # noqa: E402
-
 from n12_agent.agent import run_diagnostic  # noqa: E402
-from n12_agent.backends import BackendKind, build_model  # noqa: E402
-from n12_agent.distill import distill_cases  # noqa: E402
+from n12_agent.backends import BackendKind, build_model, configure_test_model  # noqa: E402
+from n12_chat.tool_catalog import capability_answer, catalog_record  # noqa: E402
 from n12_agent.prompts import PROFILES  # noqa: E402
 from n12_agent.schemas import SCENARIOS, RunRecord  # noqa: E402
 from n12_agent.telemetry import JetsonTelemetry, ReplayTelemetry, Telemetry  # noqa: E402
 
 DEFAULT_QUESTION = "Check current service health, resource usage, and Jetson system status."
 
-_TEST_SCENARIO_CONFIG: dict[str, tuple[list[str], dict[str, Any]]] = {
-    "healthy": (
-        ["get_service_health"],
-        {
-            "status": "healthy",
-            "action_code": "none",
-            "evidence_ids": ["E001"],
-            "summary": "Health endpoint responds normally and system readings are healthy.",
-        },
-    ),
-    "memory_growth": (
-        ["get_process_memory_history"],
-        {
-            "status": "memory_growth",
-            "action_code": "inspect_memory",
-            "evidence_ids": ["E001"],
-            "summary": "Target process RSS increased steadily across the sampled window.",
-        },
-    ),
-    "service_unresponsive": (
-        ["get_service_health"],
-        {
-            "status": "service_unresponsive",
-            "action_code": "inspect_service",
-            "evidence_ids": ["E001"],
-            "summary": "Local service health endpoint timed out and is unresponsive.",
-        },
-    ),
-    "high_load": (
-        ["get_gpu_and_power", "get_top_processes"],
-        {
-            "status": "high_load",
-            "action_code": "inspect_hardware",
-            "evidence_ids": ["E001", "E002"],
-            "summary": "Sustained high CPU and GPU load observed without thermal warning.",
-        },
-    ),
-    "thermal_warning": (
-        ["get_jetson_status"],
-        {
-            "status": "thermal_warning",
-            "action_code": "inspect_hardware",
-            "evidence_ids": ["E001"],
-            "summary": "Jetson thermal zones exceeded 80C threshold.",
-        },
-    ),
-    "info": (
-        [],
-        {
-            "status": "info",
-            "action_code": "none",
-            "evidence_ids": [],
-            "summary": "Read-only diagnostic agent ready; no telemetry probes were needed.",
-        },
-    ),
-}
-
-
 def build_parser() -> argparse.ArgumentParser:
     """Create the argument parser for ``python -m n12_agent``."""
     parser = argparse.ArgumentParser(
         prog="python -m n12_agent",
-        description="N12 Jetson read-only PydanticAI diagnostic agent and distillation CLI.",
+        description="N12 Jetson read-only PydanticAI diagnostic agent and chat CLI.",
     )
     parser.add_argument(
         "question",
         nargs="?",
         default=None,
-        help="Diagnostic question for single-shot mode.",
+        help="Diagnostic question, or first question with --chat.",
     )
     parser.add_argument(
         "--backend",
@@ -151,8 +91,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--chat",
         action="store_true",
-        help="Start an interactive multi-question diagnostic REPL.",
+        help="Start a diagnostic chat window. Type /help for commands.",
     )
+    parser.add_argument("--plain", action="store_true", help="Use line mode with --chat.")
     parser.add_argument(
         "--pretty",
         action="store_true",
@@ -166,29 +107,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--trace",
-        action="store_true",
-        help="Print step-by-step tool observations (to stderr in JSON mode, or inline with --pretty/--chat).",
-    )
-    parser.add_argument(
-        "--distill-input",
-        type=Path,
-        default=None,
-        help="JSON or JSONL file of distillation cases for batch SFT export.",
-    )
-    parser.add_argument(
-        "--distill-output",
-        type=Path,
-        default=None,
-        help="Output JSONL path for validated short-prompt SFT trajectories.",
-    )
-    parser.add_argument(
-        "--student-model",
-        default="Qwen3-1.7B",
-        help="Student model name recorded in distilled SFT output (default: Qwen3-1.7B).",
+        action=argparse.BooleanOptionalAction,
+        help="Show calls (default on in chat; stderr in JSON mode).",
     )
     return parser
 
 
+# Select the data source separately from the model that decides which tools to call.
 def _build_telemetry(args: argparse.Namespace) -> Telemetry:
     if args.telemetry == "replay":
         return ReplayTelemetry(scenario=args.scenario)
@@ -198,23 +123,6 @@ def _build_telemetry(args: argparse.Namespace) -> Telemetry:
         health_path=args.health_path,
         log_path=args.log_path,
     )
-
-
-def _configure_test_model(model: Any, telemetry_kind: str, scenario: str) -> None:
-    if not isinstance(model, TestModel) or model.custom_output_args is not None:
-        return
-    if telemetry_kind == "jetson":
-        model.call_tools = ["get_jetson_status"]
-        model.custom_output_args = {
-            "status": "unresolved",
-            "action_code": "collect_more_data",
-            "evidence_ids": [],
-            "summary": "Offline test model completed live-probe placeholder run.",
-        }
-        return
-    call_tools, output_args = _TEST_SCENARIO_CONFIG.get(scenario, _TEST_SCENARIO_CONFIG["healthy"])
-    model.call_tools = list(call_tools)
-    model.custom_output_args = dict(output_args)
 
 
 def _append_log(log_path: Path | None, record: RunRecord) -> None:
@@ -273,96 +181,42 @@ def _emit_run_output(record: RunRecord, pretty: bool, trace: bool) -> None:
         print(f"trace:\n{trace_text}", file=sys.stderr)
 
 
-def _load_cases(path: Path) -> list[dict[str, Any]]:
-    if not path.is_file():
-        raise FileNotFoundError(f"Distillation input file not found: {path}")
-    text = path.read_text(encoding="utf-8")
-    if not text.strip():
-        return []
-
-    if path.suffix.lower() not in (".jsonl", ".ndjson"):
-        try:
-            parsed = json.loads(text)
-        except json.JSONDecodeError:
-            parsed = None
-        if parsed is not None:
-            if isinstance(parsed, list):
-                if not all(isinstance(item, dict) for item in parsed):
-                    raise ValueError("JSON case list must contain only objects")
-                return parsed
-            if isinstance(parsed, dict) and isinstance(parsed.get("cases"), list):
-                if not all(isinstance(item, dict) for item in parsed["cases"]):
-                    raise ValueError("JSON 'cases' array must contain only objects")
-                return parsed["cases"]
-            if isinstance(parsed, dict):
-                return [parsed]
-            raise ValueError("Distillation JSON input must be an object or array of objects")
-
-    cases: list[dict[str, Any]] = []
-    for lineno, raw_line in enumerate(text.splitlines(), start=1):
-        line = raw_line.strip()
-        if not line:
-            continue
-        item = json.loads(line)
-        if not isinstance(item, dict):
-            raise ValueError(f"Line {lineno} in {path} must be a JSON object")
-        cases.append(item)
-    return cases
-
-
-def _run_chat(args: argparse.Namespace, model: Any, model_name: str, telemetry: Telemetry) -> int:
-    turn = 0
-    interactive = sys.stdin.isatty()
-    try:
-        while True:
-            if interactive:
-                sys.stdout.write("n12> ")
-                sys.stdout.flush()
-            raw = sys.stdin.readline()
-            if not raw:
-                break
-            question = raw.strip()
-            if not question:
-                continue
-            if question.lower() in {"exit", "quit", ":q"}:
-                break
-
-            turn += 1
-            case_id = f"{args.case_id}-{turn}" if args.case_id else None
-            record = run_diagnostic(
-                question=question,
-                model=model,
-                model_name=model_name,
-                telemetry=telemetry,
-                profile=args.profile,
-                case_id=case_id,
-                cache_mode=args.cache_mode,
-                backend=args.backend,
-            )
-            _append_log(args.log, record)
-            print(_format_pretty(record, include_trace=args.trace))
-    except KeyboardInterrupt:
-        if interactive:
-            sys.stdout.write("\n")
-            sys.stdout.flush()
-    return 0
-
-
 def _exit_code_for_record(record: RunRecord) -> int:
     return 0 if record.outcome in ("answered", "replied", "unresolved") else 1
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+# Keep logging, presentation and exit status consistent for one-shot requests.
+def _finish(args, record):
+    _emit_run_output(record, pretty=args.pretty, trace=args.trace)
+    try:
+        _append_log(args.log, record)
+    except OSError as exc:
+        print(f"Cannot write --log: {exc}", file=sys.stderr)
+        return 1
+    return _exit_code_for_record(record)
+
+
+def main(argv: Sequence[str] | None = None, *, controller=None) -> int:
     """CLI entry point returning process exit code."""
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.plain and not args.chat:
+        parser.error("--plain requires --chat")
+    for flag, port in (("--model-port", args.model_port), ("--health-port", args.health_port)):
+        if port is not None and not 1 <= port <= 65535:
+            parser.error(f"{flag} must be in 1..65535")
+    if args.pid is not None and args.pid <= 0:
+        parser.error("--pid must be positive")
+    if args.question is not None and not args.question.strip():
+        parser.error("question must not be empty")
     if args.cache_mode and args.backend != "local":
         parser.error("--cache-mode requires --backend local")
 
-    if args.distill_input is not None and args.distill_output is None:
-        print("Error: --distill-output is required when --distill-input is set.", file=sys.stderr)
-        return 1
-
+    # Answer catalog questions from local definitions before opening a model connection.
+    if not args.chat and args.question:
+        answer = capability_answer(args.question, args)
+        if answer:
+            return _finish(args, catalog_record(args, _build_telemetry(args), answer))
     try:
         backend: BackendKind = args.backend
         model, resolved_model = build_model(
@@ -376,42 +230,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
-    _configure_test_model(model, args.telemetry, args.scenario)
-
-    if args.distill_input is not None:
-        try:
-            cases = _load_cases(args.distill_input)
-        except (OSError, ValueError, json.JSONDecodeError) as exc:
-            print(f"Error loading distillation cases: {exc}", file=sys.stderr)
-            return 1
-
-        stats = distill_cases(
-            cases=cases,
-            model=model,
-            model_name=resolved_model,
-            output_jsonl=args.distill_output,
-            student_model_name=args.student_model,
-            backend=args.backend,
-        )
-        if args.pretty:
-            print(
-                f"distill complete: total={stats['total']} "
-                f"accepted={stats['accepted']} rejected={stats['rejected']} "
-                f"output={args.distill_output}"
-            )
-        else:
-            print(json.dumps(stats, ensure_ascii=False, indent=2))
-        return 0
+    configure_test_model(model, args.telemetry, args.scenario)
 
     telemetry = _build_telemetry(args)
 
+    # Interactive and one-shot requests share the same diagnostic function.
     if args.chat:
-        return _run_chat(args, model=model, model_name=resolved_model, telemetry=telemetry)
+        from n12_chat.chat_session import chat
+        return chat(args, model, resolved_model, telemetry, run_diagnostic, _append_log, controller)
 
     question = args.question if args.question is not None else DEFAULT_QUESTION
-    if not question.strip():
-        print("Error: question must not be empty.", file=sys.stderr)
-        return 1
 
     record = run_diagnostic(
         question=question,
@@ -423,9 +251,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         cache_mode=args.cache_mode,
         backend=args.backend,
     )
-    _append_log(args.log, record)
-    _emit_run_output(record, pretty=args.pretty, trace=args.trace)
-    return _exit_code_for_record(record)
+    return _finish(args, record)
 
 
 if __name__ == "__main__":
